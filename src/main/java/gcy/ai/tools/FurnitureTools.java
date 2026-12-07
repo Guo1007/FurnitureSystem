@@ -81,25 +81,49 @@ public class FurnitureTools {
     private static final int TOOL_RESULT_LIMIT = 10;
 
     /**
-     * 根据商品名称模糊搜索商品。
+     * 根据商品名称和可选价格区间搜索商品。
      *
-     * @param name 搜索关键词
+     * @param name     搜索关键词
+     * @param minPrice 最低价格（元，可为空）
+     * @param maxPrice 最高价格（元，可为空）
      * @return 匹配的商品列表文本
      */
-    @Tool("根据商品名称模糊搜索商品，仅返回名称、ID和价格")
-    public String searchFurniture(String name) {
-        log.debug("调用searchFurniture, name={}", name);
+    @Tool("""
+            根据商品名称模糊搜索商品，支持按价格区间筛选，返回名称、ID、价格和库存。
+            name 必填，传关键词如「沙发」「餐桌」「床」。
+            minPrice / maxPrice 为可选的人民币整数元；用户没提到价格范围时不要传这两个字段（不要传 null、None 或空值）。
+            """)
+    public String searchFurniture(String name, Integer minPrice, Integer maxPrice) {
+        log.debug("调用searchFurniture, name={}, minPrice={}, maxPrice={}", name, minPrice, maxPrice);
         // 空关键词不能丢进 like：会退化成 LIKE '%%' 全表扫，把整库商品都捞回来
         if (name == null || name.trim().isEmpty()) {
             return "请告诉我您想找什么家具，比如「沙发」「餐桌」「床」～";
         }
-        List<Furniture> list = furnitureMapper.selectList(
-                new LambdaQueryWrapper<Furniture>()
-                        .select(Furniture::getId, Furniture::getFName, Furniture::getPrice, Furniture::getStock)
-                        .like(Furniture::getFName, name.trim())
-                        .last("LIMIT " + TOOL_RESULT_LIMIT)
-        );
+        LambdaQueryWrapper<Furniture> wrapper = new LambdaQueryWrapper<Furniture>()
+                .select(Furniture::getId, Furniture::getFName, Furniture::getPrice,
+                        Furniture::getStock, Furniture::getSaleCount)
+                .like(Furniture::getFName, name.trim());
+        boolean hasPriceFilter = false;
+        if (minPrice != null && minPrice > 0) {
+            wrapper.ge(Furniture::getPrice, BigDecimal.valueOf(minPrice));
+            hasPriceFilter = true;
+        }
+        if (maxPrice != null && maxPrice > 0) {
+            wrapper.le(Furniture::getPrice, BigDecimal.valueOf(maxPrice));
+            hasPriceFilter = true;
+        }
+        if (hasPriceFilter) {
+            wrapper.orderByAsc(Furniture::getPrice);
+        } else {
+            wrapper.orderByDesc(Furniture::getSaleCount);
+        }
+        wrapper.last("LIMIT " + TOOL_RESULT_LIMIT);
+
+        List<Furniture> list = furnitureMapper.selectList(wrapper);
         if (list.isEmpty()) {
+            if (hasPriceFilter) {
+                return String.format("未找到价格范围内名称包含「%s」的商品，可以适当放宽预算试试～", name);
+            }
             return "未找到名称中包含「" + name + "」的商品";
         }
         StringBuilder sb = new StringBuilder("【搜索结果】\n");
@@ -108,7 +132,7 @@ public class FurnitureTools {
                     f.getFName(), f.getId(), f.getPrice(), f.getStock()));
         }
         if (list.size() >= TOOL_RESULT_LIMIT) {
-            sb.append(String.format("（结果较多，仅列出前 %d 条，可提供更具体的关键词）\n", TOOL_RESULT_LIMIT));
+            sb.append(String.format("（结果较多，仅列出前 %d 条，可提供更具体的关键词或价格范围）\n", TOOL_RESULT_LIMIT));
         }
         return sb.toString();
     }
@@ -524,6 +548,17 @@ public class FurnitureTools {
             return "购物车是空的。请提示用户先把商品加入购物车。";
         }
         Map<Long, Furniture> furnitureMap = loadFurnitureMap(items);
+        // 批量加载多规格 SKU 价格、库存与规格文案，避免购物车里选了高价规格却误报商品基础价
+        List<Long> skuIds = items.stream()
+                .map(OrderItemDTO::getSkuId)
+                .filter(Objects::nonNull)
+                .distinct()
+                .collect(Collectors.toList());
+        Map<Long, Sku> skuMap = skuIds.isEmpty() ? Map.of()
+                : skuMapper.selectByIds(skuIds).stream()
+                        .collect(Collectors.toMap(Sku::getId, s -> s));
+        Map<Long, String> skuSpecTextMap = loadSkuSpecTextMap(skuIds);
+
         StringBuilder sb = new StringBuilder("【购物车】\n");
         BigDecimal total = BigDecimal.ZERO;
         for (OrderItemDTO item : items) {
@@ -531,14 +566,59 @@ public class FurnitureTools {
             if (f == null) {
                 continue;
             }
+            Sku sku = item.getSkuId() != null ? skuMap.get(item.getSkuId()) : null;
             int qty = item.getQuantity() == null ? 1 : item.getQuantity();
-            BigDecimal price = f.getPrice() == null ? BigDecimal.ZERO : f.getPrice();
+            BigDecimal price = (sku != null && sku.getPrice() != null)
+                    ? sku.getPrice()
+                    : (f.getPrice() == null ? BigDecimal.ZERO : f.getPrice());
+            int stock = (sku != null && sku.getStock() != null)
+                    ? sku.getStock()
+                    : (f.getStock() == null ? 0 : f.getStock());
+            String specText = sku != null ? skuSpecTextMap.getOrDefault(sku.getId(), "") : "";
             total = total.add(price.multiply(BigDecimal.valueOf(qty)));
-            sb.append(String.format("- %s [商品:%d] | ¥%s × %d | 库存%d件\n",
-                    f.getFName(), f.getId(), price, qty, f.getStock()));
+            if (!specText.isEmpty()) {
+                sb.append(String.format("- %s（%s） [商品:%d] | ¥%s × %d | 库存%d件\n",
+                        f.getFName(), specText, f.getId(), price, qty, stock));
+            } else {
+                sb.append(String.format("- %s [商品:%d] | ¥%s × %d | 库存%d件\n",
+                        f.getFName(), f.getId(), price, qty, stock));
+            }
         }
         sb.append(String.format("合计 ¥%s（%d 条明细）", total, items.size()));
         return sb.toString();
+    }
+
+    /**
+     * 批量加载 SKU 对应的可读规格描述（如「尺寸:1.8m, 颜色:米白」）。
+     */
+    private Map<Long, String> loadSkuSpecTextMap(List<Long> skuIds) {
+        if (skuIds == null || skuIds.isEmpty()) {
+            return Map.of();
+        }
+        List<SkuSpec> skuSpecs = skuSpecMapper.selectList(
+                new LambdaQueryWrapper<SkuSpec>().in(SkuSpec::getSkuId, skuIds));
+        if (skuSpecs.isEmpty()) {
+            return Map.of();
+        }
+        List<Long> groupIds = skuSpecs.stream().map(SkuSpec::getSpecGroupId).distinct().collect(Collectors.toList());
+        List<Long> valueIds = skuSpecs.stream().map(SkuSpec::getSpecValueId).distinct().collect(Collectors.toList());
+        Map<Long, String> groupNames = groupIds.isEmpty() ? Map.of()
+                : specGroupMapper.selectByIds(groupIds).stream()
+                        .collect(Collectors.toMap(SpecGroup::getId, SpecGroup::getGroupName));
+        Map<Long, String> valueNames = valueIds.isEmpty() ? Map.of()
+                : specValueMapper.selectByIds(valueIds).stream()
+                        .collect(Collectors.toMap(SpecValue::getId, SpecValue::getValueName));
+        Map<Long, List<SkuSpec>> bySku = skuSpecs.stream()
+                .collect(Collectors.groupingBy(SkuSpec::getSkuId));
+        Map<Long, String> result = new HashMap<>();
+        for (Map.Entry<Long, List<SkuSpec>> entry : bySku.entrySet()) {
+            String text = entry.getValue().stream()
+                    .map(ss -> groupNames.getOrDefault(ss.getSpecGroupId(), "") + ":"
+                            + valueNames.getOrDefault(ss.getSpecValueId(), ""))
+                    .collect(Collectors.joining(", "));
+            result.put(entry.getKey(), text);
+        }
+        return result;
     }
 
     /**
@@ -705,26 +785,14 @@ public class FurnitureTools {
             }
         }
 
-        // 建议集合：按单张可抵金额降序，取前 maxStackCount 张，折扣券最多 1 张。
-        // 刻意不做组合搜索——单张排序取前 N 讲得清；组合择优（已移除的 pickBestCoupons）讲不清。
-        // 也不把各张抵扣相加对外宣称「合计省 X」：券有封顶比例，边际值相加不等于实际抵扣。
-        usableOptions.sort((a, b) -> b.getEstimate().compareTo(a.getEstimate()));
+        // 建议集合严格遵守服务端叠加规则：
+        // 不可叠加券（stackable != 1）只能单用一张；可叠加券最多取 stackCap 张且折扣券最多 1 张。
+        // 两组候选均通过交易侧 estimateForUser 真实试算总抵扣额（含封顶比例），取省得更多的合法方案。
         int stackCap = vo.getMaxStackCount() == null ? 1 : vo.getMaxStackCount();
-        List<Long> suggestIds = new ArrayList<>();
-        int discountCount = 0;
-        for (CouponOptionVO opt : usableOptions) {
-            if (suggestIds.size() >= stackCap) {
-                break;
-            }
-            UserCouponVO uc = couponMap.get(opt.getUserCouponId());
-            if (uc != null && Integer.valueOf(2).equals(uc.getType())) {
-                if (discountCount >= 1) {
-                    continue;
-                }
-                discountCount++;
-            }
-            suggestIds.add(opt.getUserCouponId());
-        }
+        CouponSuggestion suggestion = pickSuggestedCoupons(
+                usableOptions, couponMap, stackCap,
+                candidateIds -> evaluateComboDiscount(userId, cart, candidateIds));
+        List<Long> suggestIds = suggestion.couponIds();
 
         StringBuilder sb = new StringBuilder();
         sb.append(String.format("【本单商品 ¥%s，可用券 %d 张】\n", vo.getGoodsTotal(), usableLines.size()));
@@ -738,17 +806,108 @@ public class FurnitureTools {
             unusableLines.forEach(line -> sb.append(line).append('\n'));
         }
         if (vo.getMaxStackCount() != null) {
-            sb.append(String.format("规则提示：最多叠加 %d 张，折扣券每单限用 1 张。\n", vo.getMaxStackCount()));
+            sb.append(String.format("规则提示：可叠加券最多叠加 %d 张（折扣券每单限用 1 张），不可叠加券仅可单独使用。\n",
+                    vo.getMaxStackCount()));
         }
         // 用券建议由前端按钮触发预勾选，用户仍可在选券弹窗里取消，AI 不直接改单
         if (!suggestIds.isEmpty()) {
-            sb.append(String.format("建议先叠这 %d 张（按单张可抵从高到低，未做组合择优，结算页可自行调整）。\n",
-                    suggestIds.size()));
+            if (suggestion.totalDiscount() != null && suggestion.totalDiscount().compareTo(BigDecimal.ZERO) > 0) {
+                sb.append(String.format("建议优先用这 %d 张，预计合计可省 ¥%s（已按真实叠加与封顶规则试算，结算页可自行调整）。\n",
+                        suggestIds.size(), suggestion.totalDiscount()));
+            } else {
+                sb.append(String.format("建议优先用这 %d 张（结算页可自行调整）。\n", suggestIds.size()));
+            }
             sb.append("[用券]")
                     .append(suggestIds.stream().map(String::valueOf).collect(Collectors.joining(",")))
                     .append("[/用券]");
         }
         return sb.toString();
+    }
+
+    /**
+     * 调交易侧试算接口获取指定券组合的真实总抵扣额（含叠加比例封顶校验）。
+     */
+    private BigDecimal evaluateComboDiscount(Long userId, List<OrderItemDTO> cart, List<Long> couponIds) {
+        if (couponIds == null || couponIds.isEmpty()) {
+            return BigDecimal.ZERO;
+        }
+        try {
+            Result res = orderService.estimateForUser(userId, new OrderEstimateDTO(cart, couponIds));
+            if (Boolean.TRUE.equals(res.getSuccess()) && res.getData() instanceof CouponEstimateVO evo
+                    && evo.getTotalDiscount() != null) {
+                return evo.getTotalDiscount();
+            }
+        } catch (Exception e) {
+            log.warn("组合用券试算失败，回落为 0: couponIds={}", couponIds, e);
+        }
+        return BigDecimal.ZERO;
+    }
+
+    /**
+     * 在「单张最佳不可叠加券」与「多张可叠加券组合」之间择优，保证建议集合 100% 合法。
+     */
+    static CouponSuggestion pickSuggestedCoupons(
+            List<CouponOptionVO> usableOptions,
+            Map<Long, UserCouponVO> couponMap,
+            int stackCap,
+            java.util.function.Function<List<Long>, BigDecimal> discountEvaluator) {
+        if (usableOptions == null || usableOptions.isEmpty()) {
+            return new CouponSuggestion(List.of(), BigDecimal.ZERO);
+        }
+        List<CouponOptionVO> sorted = new ArrayList<>(usableOptions);
+        sorted.sort((a, b) -> b.getEstimate().compareTo(a.getEstimate()));
+
+        // 候选 A：单张抵扣最高的不可叠加券（stackable != 1）
+        List<Long> nonStackableCandidate = List.of();
+        BigDecimal nonStackableDiscount = BigDecimal.ZERO;
+        for (CouponOptionVO opt : sorted) {
+            UserCouponVO uc = couponMap.get(opt.getUserCouponId());
+            if (uc == null || !Integer.valueOf(1).equals(uc.getStackable())) {
+                nonStackableCandidate = List.of(opt.getUserCouponId());
+                nonStackableDiscount = discountEvaluator.apply(nonStackableCandidate);
+                break;
+            }
+        }
+
+        // 候选 B：可叠加券（stackable == 1）按单张可抵降序取最多 stackCap 张，且折扣券最多 1 张
+        int cap = Math.max(1, stackCap);
+        List<Long> stackableCandidate = new ArrayList<>();
+        int discountCount = 0;
+        for (CouponOptionVO opt : sorted) {
+            if (stackableCandidate.size() >= cap) {
+                break;
+            }
+            UserCouponVO uc = couponMap.get(opt.getUserCouponId());
+            if (uc == null || !Integer.valueOf(1).equals(uc.getStackable())) {
+                continue;
+            }
+            if (Integer.valueOf(2).equals(uc.getType())) {
+                if (discountCount >= 1) {
+                    continue;
+                }
+                discountCount++;
+            }
+            stackableCandidate.add(opt.getUserCouponId());
+        }
+        BigDecimal stackableDiscount = stackableCandidate.isEmpty()
+                ? BigDecimal.ZERO
+                : discountEvaluator.apply(stackableCandidate);
+
+        if (nonStackableCandidate.isEmpty()) {
+            return new CouponSuggestion(List.copyOf(stackableCandidate), stackableDiscount);
+        }
+        if (stackableCandidate.isEmpty()) {
+            return new CouponSuggestion(nonStackableCandidate, nonStackableDiscount);
+        }
+        // 抵扣相同时优先用张数更少的方案（不白白浪费额外优惠券）
+        int cmp = stackableDiscount.compareTo(nonStackableDiscount);
+        if (cmp > 0) {
+            return new CouponSuggestion(List.copyOf(stackableCandidate), stackableDiscount);
+        }
+        return new CouponSuggestion(nonStackableCandidate, nonStackableDiscount);
+    }
+
+    record CouponSuggestion(List<Long> couponIds, BigDecimal totalDiscount) {
     }
 
     // ==================== 榜单 ====================

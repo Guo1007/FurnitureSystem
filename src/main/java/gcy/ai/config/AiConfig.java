@@ -3,7 +3,7 @@ package gcy.ai.config;
 import dev.langchain4j.community.store.embedding.redis.RedisEmbeddingStore;
 import dev.langchain4j.data.document.Document;
 import dev.langchain4j.data.document.DocumentSplitter;
-import dev.langchain4j.data.document.loader.ClassPathDocumentLoader;
+import dev.langchain4j.data.document.Metadata;
 import dev.langchain4j.data.document.splitter.DocumentSplitters;
 import dev.langchain4j.data.segment.TextSegment;
 import dev.langchain4j.memory.chat.ChatMemoryProvider;
@@ -23,12 +23,22 @@ import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.io.Resource;
+import org.springframework.core.io.support.PathMatchingResourcePatternResolver;
 import org.springframework.data.redis.core.Cursor;
 import org.springframework.data.redis.core.ScanOptions;
 import org.springframework.data.redis.core.StringRedisTemplate;
 
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashSet;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Set;
 
@@ -45,7 +55,8 @@ import static gcy.system.utils.RedisConstants.EMBEDDING_WILDCARD_KEY;
  * RAG 知识库与 Tool Calling 分工策略：
  * - Tool Calling 负责产品数据（商品、库存、价格）查询，始终从数据库实时获取最新数据
  * - RAG 知识库负责静态政策/FAQ（如退换货规则、配送说明、系统功能简介），启动时从 classpath:content 目录加载
- * - System Prompt 中已明确指示 AI 优先使用 Tool 查询产品数据，RAG 仅作补充参考
+ * - 通过文档内容 SHA-256 哈希控制增量刷新：内容未变直接复用向量，修改文档重启即自动清旧重摄入
+ * - 直接使用 Spring Resource 读取 Markdown/TXT，避免引入重型的 {@code langchain4j-easy-rag}（含未使用的 ONNX/Tika）
  * </p>
  *
  * @author 郭名城
@@ -62,65 +73,34 @@ public class AiConfig {
     private static final Duration EMBEDDING_TTL = Duration.ofDays(30);
 
     /**
-     * 「已摄入」标记 key 的有效期，25天，刻意短于向量本身的 30 天。
+     * 「已摄入」哈希标记 key 的有效期，25天，刻意短于向量本身的 30 天。
      * <p>
-     * 两者若用同一个 TTL，标记会比向量活得更久或同时失效：
-     * 标记仍在而向量已过期时，会跳过摄入、静默退化成空知识库，
-     * AI 照常回答却检索不到任何内容。标记先过期可确保到期后重新摄入。
+     * 标记先过期可确保到期前自动重刷，避免标记仍在而向量已过期导致静默退化成空知识库。
+     * </p>
      */
     private static final Duration EMBEDDING_MARK_TTL = Duration.ofDays(25);
 
-    /**
-     * Redis聊天记忆存储
-     */
     private final ChatMemoryStore redisChatMemoryStore;
 
-    /**
-     * Redis向量嵌入存储
-     */
     private final RedisEmbeddingStore redisEmbeddingStore;
 
-    /**
-     * Redis字符串操作模板
-     */
     private final StringRedisTemplate stringRedisTemplate;
 
     /**
-     * 创建聊天记忆提供者。
-     * <p>
-     * 使用Redis存储聊天记忆，每个会话保留最近40条消息的上下文窗口。
-     * </p>
-     *
-     * @return 聊天记忆提供者实例
+     * 创建聊天记忆提供者（每个会话保留最近 40 条消息的上下文窗口）。
      */
     @Bean
     public ChatMemoryProvider chatMemoryProvider() {
         return memoryId -> MessageWindowChatMemory.builder()
                 .id(memoryId)
                 .chatMemoryStore(redisChatMemoryStore)
-                // 从 20 提到 40：一次套装规划就要吃掉 4~6 条（用户消息 + 工具调用 + 含长 JSON 的回复），
-                // 20 条只够 3~5 轮，多轮修正（换掉某件、再便宜点）很容易把窗口顶满导致模型「失忆」。
-                // 代价是每轮多发送历史 token，flash 模型足够便宜，可接受
+                // 40 条窗口可覆盖多轮套装规划与修正（单次规划约消耗 4~6 条消息）
                 .maxMessages(40)
                 .build();
     }
 
     /**
-     * 创建会清洗工具调用参数的流式模型。
-     * <p>
-     * 模型偶尔会把工具参数输出成 {@code None} 或空值，LangChain4j 在执行工具前
-     * 解析这些参数会直接抛 JsonParseException。这里包一层装饰器，在响应进入
-     * AiService（写入记忆、执行工具）之前把参数修成合法 JSON。
-     * </p>
-     * <p>
-     * 必须用 {@code @Qualifier} 取 starter 创建的原生模型：本 Bean 与
-     * {@code openAiStreamingChatModel} 都是 StreamingChatModel 类型，
-     * 按类型注入会产生歧义。
-     * </p>
-     *
-     * @param openAiStreamingChatModel starter 创建的原生流式模型
-     * @param toolArgumentSanitizer    工具参数清洗器
-     * @return 装饰后的流式模型
+     * 创建会清洗工具调用参数的流式模型装饰器。
      */
     @Bean
     public StreamingChatModel sanitizingStreamingChatModel(
@@ -130,44 +110,50 @@ public class AiConfig {
     }
 
     /**
-     * 创建向量嵌入存储实例。
-     * <p>
-     * 首次启动时自动加载 classpath:content 目录下的知识库文档，
-     * 将其分割、向量化后存入Redis，后续重启直接复用已有向量数据。
-     * </p>
-     *
-     * @return 向量嵌入存储实例
+     * 创建向量嵌入存储实例：按知识库文档 SHA-256 哈希决定复用或自动重建向量。
      */
     @Bean
     public EmbeddingStore<TextSegment> embeddingStore(ObjectProvider<EmbeddingModel> embeddingModelProvider) {
         EmbeddingModel embeddingModel = embeddingModelProvider.getIfAvailable();
         if (embeddingModel == null) {
-            // 宁可明确报错并跳过 RAG，也不要退回 SPI 的 BGE 模型造成维度不一致的静默失效
             log.error("未找到 EmbeddingModel bean，跳过知识库摄入，RAG 不会生效（AI 对话仍可用）。"
                     + "请检查 langchain4j.open-ai.embedding-model 配置与 EMBEDDING_KEY");
             return redisEmbeddingStore;
         }
-        Boolean alreadyIngested = stringRedisTemplate.hasKey(EMBEDDING_INGESTED_KEY);
-        if (alreadyIngested) {
-            log.info("知识库向量已存在，跳过 Embedding 摄入");
-            return redisEmbeddingStore;
-        }
-        log.info("开始摄入知识库文档到向量存储...");
+
         List<Document> documents;
-        // 知识库摄入失败不应导致整个 Spring 容器启动失败：
-        // 这是 @Bean 方法，异常直接冒泡会让整个应用起不来，
-        // 而知识库只是 AI 问答的增强项，缺了它聊天功能仍应可用。
+        String contentHash;
         try {
-            documents = ClassPathDocumentLoader.loadDocuments("content");
+            documents = loadKnowledgeDocuments();
+            if (documents.isEmpty()) {
+                log.warn("classpath:content 下未找到知识库文档，跳过摄入");
+                return redisEmbeddingStore;
+            }
+            contentHash = computeContentHash(documents);
         } catch (Exception e) {
             log.error("知识库文档加载失败，跳过摄入，AI 将以无知识库模式运行", e);
             return redisEmbeddingStore;
         }
-        // maxSegmentSizeInChars：每一段文档切片，最多允许多少个字符。
-        // maxOverlapSizeInChars：相邻两块之间，重复保留多少字符。
+
+        String ingestedHash = stringRedisTemplate.opsForValue().get(EMBEDDING_INGESTED_KEY);
+        if (contentHash.equals(ingestedHash)) {
+            log.info("知识库文档未变化（hash={}），跳过 Embedding 摄入", contentHash.substring(0, 12));
+            return redisEmbeddingStore;
+        }
+
+        log.info("检测到知识库首次加载或内容变更（old={}, new={}），开始重建向量...",
+                ingestedHash == null ? "none" : ingestedHash.substring(0, Math.min(12, ingestedHash.length())),
+                contentHash.substring(0, 12));
+
+        // 清理旧向量键，避免更新文档后旧切片残留污染检索
+        Set<String> oldKeys = scanEmbeddingKeys();
+        if (!oldKeys.isEmpty()) {
+            stringRedisTemplate.delete(oldKeys);
+            log.info("已清理旧知识库向量 key 共 {} 个", oldKeys.size());
+        }
+
         DocumentSplitter splitter = DocumentSplitters.recursive(500, 100);
         EmbeddingStoreIngestor ingestor = EmbeddingStoreIngestor.builder()
-                // 显式使用 Spring 管理的模型（与建索引时的维度来源一致）
                 .embeddingModel(embeddingModel)
                 .embeddingStore(redisEmbeddingStore)
                 .documentSplitter(splitter)
@@ -178,53 +164,98 @@ public class AiConfig {
             log.error("知识库向量摄入失败，跳过摄入，AI 将以无知识库模式运行", e);
             return redisEmbeddingStore;
         }
-        // 用 SCAN 遍历而非 KEYS，避免 O(N) 阻塞单线程 Redis
-        Set<String> embeddingKeys = new HashSet<>();
-        try (Cursor<String> cursor = stringRedisTemplate.scan(
-                ScanOptions.scanOptions().match(EMBEDDING_WILDCARD_KEY).count(100).build())) {
-            while (cursor.hasNext()) {
-                embeddingKeys.add(cursor.next());
-            }
-        }
+
+        Set<String> embeddingKeys = scanEmbeddingKeys();
         if (!embeddingKeys.isEmpty()) {
             for (String key : embeddingKeys) {
                 stringRedisTemplate.expire(key, EMBEDDING_TTL);
             }
             log.info("已为 {} 个向量 key 设置过期时间 {} 天", embeddingKeys.size(), EMBEDDING_TTL.toDays());
         }
-        stringRedisTemplate.opsForValue()
-                .set(EMBEDDING_INGESTED_KEY, String.valueOf(System.currentTimeMillis()), EMBEDDING_MARK_TTL);
-        log.info("知识库文档摄入完成，向量数据有效期 {} 天，摄入标记有效期 {} 天",
+        stringRedisTemplate.opsForValue().set(EMBEDDING_INGESTED_KEY, contentHash, EMBEDDING_MARK_TTL);
+        log.info("知识库文档摄入完成（docs={}，hash={}），向量有效期 {} 天，哈希标记有效期 {} 天",
+                documents.size(), contentHash.substring(0, 12),
                 EMBEDDING_TTL.toDays(), EMBEDDING_MARK_TTL.toDays());
         return redisEmbeddingStore;
     }
 
     /**
-     * 创建RAG内容检索器。
-     * <p>
-     * 基于向量相似度从知识库中检索相关文档片段，最低匹配分数0.5，最多返回3条结果。
-     * </p>
-     *
-     * @param embeddingStore 向量嵌入存储
-     * @return 内容检索器实例
+     * 创建 RAG 内容检索器。
      */
     @Bean
     public ContentRetriever contentRetriever(EmbeddingStore<TextSegment> embeddingStore,
                                              ObjectProvider<EmbeddingModel> embeddingModelProvider) {
         EmbeddingModel embeddingModel = embeddingModelProvider.getIfAvailable();
         if (embeddingModel == null) {
-            // 检索端若退回 SPI 的 BGE 模型，会用 384 维向量去查 1024 维索引，永远查不到
             log.error("未找到 EmbeddingModel bean，RAG 检索将始终返回空结果（AI 对话仍可用）");
             return query -> List.of();
         }
         return EmbeddingStoreContentRetriever.builder()
-                // 必须与摄入端、以及建索引时的维度来源保持一致
                 .embeddingModel(embeddingModel)
                 .embeddingStore(embeddingStore)
-                // 商品数据走工具实时查询，RAG 只补充静态政策；阈值太低会把无关政策
-                // 每轮塞进上下文，既分散模型注意力也浪费 token
+                // 商品数据走工具实时查询，RAG 只补充静态政策；阈值太低会把无关政策每轮塞进上下文
                 .minScore(0.65)
                 .maxResults(2)
                 .build();
+    }
+
+    /**
+     * 从 classpath:content 加载全部 .md 与 .txt 知识库文档（按文件名排序保证哈希稳定）。
+     */
+    private List<Document> loadKnowledgeDocuments() throws IOException {
+        PathMatchingResourcePatternResolver resolver = new PathMatchingResourcePatternResolver();
+        List<Resource> resources = new ArrayList<>();
+        resources.addAll(Arrays.asList(resolver.getResources("classpath*:content/*.md")));
+        resources.addAll(Arrays.asList(resolver.getResources("classpath*:content/*.txt")));
+        resources.sort(Comparator.comparing(r -> r.getFilename() == null ? "" : r.getFilename()));
+
+        List<Document> docs = new ArrayList<>();
+        for (Resource resource : resources) {
+            if (!resource.exists() || !resource.isReadable()) {
+                continue;
+            }
+            String text = resource.getContentAsString(StandardCharsets.UTF_8);
+            if (text.isBlank()) {
+                continue;
+            }
+            String fileName = resource.getFilename() != null ? resource.getFilename() : "knowledge.md";
+            docs.add(Document.from(text, Metadata.from("file_name", fileName)));
+        }
+        return docs;
+    }
+
+    /**
+     * 计算全部知识库文档内容的 SHA-256 哈希，用于判断重启时是否需要重新摄入。
+     */
+    private String computeContentHash(List<Document> documents) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            for (Document doc : documents) {
+                String name = doc.metadata().getString("file_name");
+                if (name != null) {
+                    md.update(name.getBytes(StandardCharsets.UTF_8));
+                    md.update((byte) '\n');
+                }
+                md.update(doc.text().getBytes(StandardCharsets.UTF_8));
+                md.update((byte) '\n');
+            }
+            return HexFormat.of().formatHex(md.digest());
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 不可用", e);
+        }
+    }
+
+    /**
+     * 用 SCAN 扫描向量键，避免 KEYS 阻塞单线程 Redis。
+     */
+    private Set<String> scanEmbeddingKeys() {
+        Set<String> keys = new HashSet<>();
+        try (Cursor<String> cursor = stringRedisTemplate.scan(
+                ScanOptions.scanOptions().match(EMBEDDING_WILDCARD_KEY).count(100).build())) {
+            while (cursor.hasNext()) {
+                keys.add(cursor.next());
+            }
+        }
+        return keys;
     }
 }

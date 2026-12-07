@@ -1,6 +1,5 @@
 package gcy.ai.controller;
 
-import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import dev.langchain4j.data.message.AiMessage;
 import dev.langchain4j.data.message.ChatMessage;
 import dev.langchain4j.data.message.ToolExecutionResultMessage;
@@ -12,10 +11,6 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import gcy.ai.aiservice.FurnitureAiService;
 import gcy.system.entity.dto.Result;
 import gcy.system.entity.dto.UserDTO;
-import gcy.system.entity.pojo.Favorite;
-import gcy.system.entity.pojo.Furniture;
-import gcy.system.mapper.FavoriteMapper;
-import gcy.system.mapper.FurnitureMapper;
 import gcy.system.utils.UserHolder;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
@@ -35,10 +30,8 @@ import reactor.core.publisher.Flux;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.stream.Collectors;
 
 import static gcy.system.utils.RedisConstants.AI_CHAT_MEMORY_KEY;
 
@@ -60,10 +53,6 @@ import static gcy.system.utils.RedisConstants.AI_CHAT_MEMORY_KEY;
 public class AiChatController {
 
     private final FurnitureAiService furnitureAiService;
-
-    private final FavoriteMapper favoriteMapper;
-
-    private final FurnitureMapper furnitureMapper;
 
     /**
      * 会话记忆存储，用于流式聊天失败重试前回滚已写入的用户消息。
@@ -105,12 +94,12 @@ public class AiChatController {
         Flux<String> metaEvent = isNew
                 ? Flux.just(metaJson(conversationId))
                 : Flux.empty();
-        String userContext = buildUserContext(userId);
-        String enhancedMessage = userContext.isEmpty() ? message : userContext + "\n\n用户消息：" + message;
+        // 直接传递用户原始提问，避免往 UserMessage 拼接收藏列表导致记忆膨胀与 RAG 检索向量被稀释；
+        // 模型需要参考用户收藏时，按需调用 FurnitureTools.queryUserFavorites(@ToolMemoryId) 即可。
         // 记录本次是否已经向客户端吐出过内容。中途失败时重发会造成内容重复、
         // token 翻倍、工具被重复执行，因此只在「尚未输出任何内容」的连接建立阶段才重试。
         AtomicBoolean emitted = new AtomicBoolean(false);
-        Flux<String> chatStream = furnitureAiService.streamChat(memoryId, enhancedMessage)
+        Flux<String> chatStream = furnitureAiService.streamChat(memoryId, message)
                 .map(s -> {
                     emitted.set(true);
                     return contentJson(s);
@@ -126,7 +115,7 @@ public class AiChatController {
                     // 后续多轮对话上下文。
                     log.error("AI聊天连接阶段失败，回滚本轮记忆后重试一次（冷启动唤醒）: {}", e.getMessage(), e);
                     rollbackFailedTurn(memoryId);
-                    return furnitureAiService.streamChat(memoryId, enhancedMessage)
+                    return furnitureAiService.streamChat(memoryId, message)
                             .map(this::contentJson)
                             .concatWith(Flux.just("[DONE]"))
                             .onErrorResume(e2 -> {
@@ -256,46 +245,6 @@ public class AiChatController {
         } catch (JsonProcessingException e) {
             return "{\"error\":\"序列化异常\"}";
         }
-    }
-
-    /**
-     * 构建用户上下文信息，用于注入到 AI 消息中实现个性化推荐。
-     * <p>
-     * 收集当前登录用户的收藏商品列表，拼接为上下文文本。
-     * 若用户未登录，则返回空字符串。
-     * </p>
-     *
-     * @param userId 当前登录用户ID
-     * @return 用户上下文信息文本，未登录时返回空字符串
-     */
-    private String buildUserContext(Long userId) {
-        if (userId == null || userId == 0) {
-            return "";
-        }
-        StringBuilder ctx = new StringBuilder();
-        List<Favorite> favorites = favoriteMapper.selectList(
-                new LambdaQueryWrapper<Favorite>().eq(Favorite::getUserId, userId));
-        if (!favorites.isEmpty()) {
-            // 批量查询所有收藏商品，避免 N+1
-            List<Long> furnitureIds = favorites.stream()
-                    .limit(5)
-                    .map(Favorite::getFurnitureId)
-                    .collect(Collectors.toList());
-            Map<Long, Furniture> furnitureMap = furnitureMapper.selectByIds(furnitureIds)
-                    .stream()
-                    .collect(Collectors.toMap(Furniture::getId, f -> f));
-            ctx.append("该用户已收藏以下商品：");
-            ctx.append(favorites.stream()
-                    .limit(5)
-                    .map(fav -> {
-                        Furniture f = furnitureMap.get(fav.getFurnitureId());
-                        return f != null ? f.getFName() + "(ID:" + f.getId() + ")" : "";
-                    })
-                    .filter(s -> !s.isEmpty())
-                    .collect(Collectors.joining("、")));
-            ctx.append("。");
-        }
-        return ctx.toString();
     }
 
     /**

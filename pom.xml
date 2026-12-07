@@ -172,13 +172,6 @@
             <version>1.3.0-beta9</version>
         </dependency>
 
-        <!-- RAG Easy 依赖 -->
-        <dependency>
-            <groupId>dev.langchain4j</groupId>
-            <artifactId>langchain4j-easy-rag</artifactId>
-            <version>1.3.0-beta9</version>
-        </dependency>
-
         <!-- LangChain4j Redis 向量数据库支持 -->
         <dependency>
             <groupId>dev.langchain4j</groupId>
