@@ -130,17 +130,15 @@ public final class RedisConstants {
     public static final String CACHE_FURNITURE_KEY = "cache:furniture:";
 
     /**
-     * 家具缓存逻辑过期时长（分钟）。
-     * 逻辑过期由 RedisData.expireTime 控制，用于触发缓存重建；
-     * 数值应大于普通热点数据的访问间隔，避免频繁重建。
+     * 家具与分类缓存基础过期时长（分钟）。
+     * 写入时附加 {@link #CACHE_TTL_JITTER_MINUTES} 范围内的随机抖动，防止缓存集中失效引发雪崩。
      */
     public static final Long CACHE_FURNITURE_TTL = 120L;
 
     /**
-     * 家具缓存物理 TTL（分钟），作为逻辑过期的兜底。
-     * 防止缓存 key 长期驻留 Redis 导致脏数据，24 小时未访问即物理淘汰。
+     * 缓存过期随机抖动上限（分钟）
      */
-    public static final Long CACHE_FURNITURE_PHYSICAL_TTL = 1440L;
+    public static final Long CACHE_TTL_JITTER_MINUTES = 15L;
 
     /**
      * 家具分类列表缓存
@@ -151,18 +149,6 @@ public final class RedisConstants {
      * 缓存穿透空值 TTL（分钟）
      */
     public static final Long CACHE_NULL_TTL = 2L;
-
-    // ==================== 分布式锁 ====================
-
-    /**
-     * 家具缓存重建锁，后接 furnitureId
-     */
-    public static final String LOCK_FURNITURE_KEY = "lock:furniture:";
-
-    /**
-     * 家具分类缓存重建锁
-     */
-    public static final String LOCK_FURNITURE_TYPE_KEY = "lock:furnitureTypeList";
 
     // ==================== 订单锁 ====================
 
