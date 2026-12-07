@@ -1,21 +1,19 @@
 package gcy.system.service.Impl;
 
-import cn.hutool.json.JSONUtil;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import gcy.system.entity.dto.Result;
 import gcy.system.entity.pojo.Notification;
 import gcy.system.entity.pojo.ReviewComment;
 import gcy.system.entity.vo.ReviewCommentVO;
 import gcy.system.exception.BusinessException;
-import gcy.system.listener.AiReviewConsumer.AiReviewMessage;
 import gcy.system.mapper.GoodsCommentMapper;
 import gcy.system.mapper.NotificationMapper;
 import gcy.system.mapper.ReviewCommentMapper;
+import gcy.system.service.AiReviewAsyncService;
 import gcy.system.service.IReviewCommentService;
 import gcy.system.utils.AfterCommit;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.apache.rocketmq.spring.core.RocketMQTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -42,7 +40,7 @@ public class ReviewCommentServiceImpl implements IReviewCommentService {
 
     private final GoodsCommentMapper goodsCommentMapper;
 
-    private final RocketMQTemplate rocketMQTemplate;
+    private final AiReviewAsyncService aiReviewAsyncService;
 
     /**
      * 查询评审下的评论列表，平铺结果组装为树形（子回复挂在根评论 children 下）。
@@ -82,8 +80,9 @@ public class ReviewCommentServiceImpl implements IReviewCommentService {
         comment.setStatus(0); // 待审核
         comment.setCreateTime(LocalDateTime.now());
         reviewCommentMapper.insert(comment);
-        // 发送AI自动审核消息（异步，不阻塞用户请求）
-        sendAiReviewMessage("review_comment", comment.getId());
+        // 事务提交后异步触发 AI 自动审核（不阻塞用户请求）
+        Long commentId = comment.getId();
+        AfterCommit.run(() -> aiReviewAsyncService.reviewReviewCommentAsync(commentId));
         log.info("发表评论回复: reviewId={}, userId={}, status=待审核", comment.getReviewId(), userId);
         return Result.ok();
     }
@@ -128,28 +127,5 @@ public class ReviewCommentServiceImpl implements IReviewCommentService {
             }
         }
         return roots;
-    }
-
-    /**
-     * 发送AI自动审核消息；失败仅记日志，不阻塞主流程。
-     */
-    private void sendAiReviewMessage(String type, Long id) {
-        try {
-            AiReviewMessage msg = new AiReviewMessage(type, id);
-            String json = JSONUtil.toJsonStr(msg);
-            // 走 AfterCommit 提交后再发 MQ：否则消费者查不到记录，回滚后消息也已发出
-            AfterCommit.run(() -> doSendAiReviewMessage(json, type, id));
-        } catch (Exception e) {
-            log.error("发送AI审核消息失败: type={}, id={}", type, id, e);
-        }
-    }
-
-    private void doSendAiReviewMessage(String json, String type, Long id) {
-        try {
-            rocketMQTemplate.convertAndSend("comment-auto-review-topic", json);
-            log.debug("AI审核消息已发送: type={}, id={}", type, id);
-        } catch (Exception e) {
-            log.error("发送AI审核消息失败: type={}, id={}", type, id, e);
-        }
     }
 }

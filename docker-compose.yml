@@ -45,30 +45,6 @@ services:
       timeout: 5s
       retries: 5
 
-  # ==================== RocketMQ NameServer ====================
-  rocketmq-namesrv:
-    image: apache/rocketmq:4.9.7
-    container_name: furniture-rocketmq-namesrv
-    restart: always
-    ports:
-      - "9876:9876"
-    command: sh mqnamesrv
-    environment:
-      JAVA_OPT_EXT: "-Xms64m -Xmx128m"
-
-  # ==================== RocketMQ Broker ====================
-  rocketmq-broker:
-    image: apache/rocketmq:4.9.7
-    container_name: furniture-rocketmq-broker
-    restart: always
-    depends_on:
-      - rocketmq-namesrv
-    ports:
-      - "10911:10911"
-    command: ["bash", "/home/rocketmq/rocketmq-4.9.7/bin/mqbroker", "-n", "rocketmq-namesrv:9876"]
-    environment:
-      JAVA_OPT_EXT: "-Xms128m -Xmx256m"
-
   # ==================== Spring Boot 后端 ====================
   backend:
     build:
@@ -81,8 +57,6 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
-      rocketmq-namesrv:
-        condition: service_started
     environment:
       SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/furniture-system?allowPublicKeyRetrieval=true&useSSL=false&serverTimezone=UTC&characterEncoding=utf8
       SPRING_DATASOURCE_USERNAME: root
@@ -96,7 +70,6 @@ services:
       MAIL_PORT: ${MAIL_PORT:-587}
       MAIL_USERNAME: ${MAIL_USERNAME}
       MAIL_PASSWORD: ${MAIL_PASSWORD}
-      ROCKETMQ_NAME_SERVER: rocketmq-namesrv:9876
       OSS_ENDPOINT: ${OSS_ENDPOINT:-oss-cn-beijing.aliyuncs.com}
       OSS_ACCESS_KEY: ${OSS_ACCESS_KEY}
       OSS_SECRET_KEY: ${OSS_SECRET_KEY}

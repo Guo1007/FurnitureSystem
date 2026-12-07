@@ -1,6 +1,5 @@
 package gcy.system.service.admin.Impl;
 
-import cn.hutool.json.JSONUtil;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
@@ -11,14 +10,13 @@ import gcy.system.entity.vo.admin.AdminAppendVO;
 import gcy.system.entity.vo.admin.AdminCommentVO;
 import gcy.system.entity.vo.admin.AdminReviewCommentVO;
 import gcy.system.exception.BusinessException;
-import gcy.system.listener.CommentReplyListener;
 import gcy.system.mapper.*;
 import gcy.system.mapper.admin.CommentManageMapper;
+import gcy.system.service.CommentReplyNotifyService;
 import gcy.system.service.admin.ICommentManageService;
 import gcy.system.utils.AfterCommit;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.apache.rocketmq.spring.core.RocketMQTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -33,7 +31,7 @@ import java.util.stream.Collectors;
 /**
  * 评论管理服务实现类：商品评价、追评、评价评论的审核与删除。
  * <p>
- * 审核通过评价评论时经 MQ 异步发回复通知。
+ * 审核通过评价评论时在事务提交后异步写入回复站内通知。
  *
  * @author 郭名城
  * @date 2026-07-30
@@ -51,7 +49,7 @@ public class CommentManageServiceImpl implements ICommentManageService {
 
     private final CommentManageMapper commentManageMapper;
 
-    private final RocketMQTemplate rocketMQTemplate;
+    private final CommentReplyNotifyService commentReplyNotifyService;
 
     private final UserMapper userMapper;
 
@@ -197,7 +195,7 @@ public class CommentManageServiceImpl implements ICommentManageService {
     }
 
     /**
-     * 审核通过评价评论：状态置 1；非自回复时提交事务后经 MQ 发回复通知。
+     * 审核通过评价评论：状态置 1；非自回复时提交事务后异步发送回复站内通知。
      */
     @Override
     @Transactional
@@ -210,37 +208,20 @@ public class CommentManageServiceImpl implements ICommentManageService {
                 new LambdaUpdateWrapper<ReviewComment>()
                         .eq(ReviewComment::getId, commentId)
                         .set(ReviewComment::getStatus, 1));
-        // 事务提交后再发送 MQ 通知，避免事务回滚时通知已发出（通知与审核状态不一致）
+        // 事务提交后再异步写回复通知，避免事务回滚时通知已生成
         if (comment.getReplyToUserId() != null && !comment.getReplyToUserId().equals(comment.getUserId())) {
             User replyUser = userMapper.selectById(comment.getUserId());
             String userName = replyUser != null ? replyUser.getUserName() : "用户";
             GoodsComment goodsComment = goodsCommentMapper.selectById(comment.getReviewId());
             Long goodsId = goodsComment != null ? goodsComment.getGoodsId() : null;
-            CommentReplyListener.CommentReplyMessage msg = new CommentReplyListener.CommentReplyMessage(
-                    comment.getReplyToUserId(),
-                    comment.getReviewId(),
-                    goodsId,
-                    comment.getId(),
-                    comment.getUserId(),
-                    userName,
-                    userName + " 回复了你的评论"
-            );
-            String json = JSONUtil.toJsonStr(msg);
-            AfterCommit.run(() -> sendReplyNotification(json));
+            Long targetUserId = comment.getReplyToUserId();
+            Long reviewId = comment.getReviewId();
+            Long replyCommentId = comment.getId();
+            String content = userName + " 回复了你的评论";
+            AfterCommit.run(() -> commentReplyNotifyService.sendReplyNotificationAsync(
+                    targetUserId, reviewId, goodsId, replyCommentId, content));
         }
         return Result.ok();
-    }
-
-    /**
-     * 发送评论回复通知到 MQ；失败仅记日志，不影响审核主流程。
-     */
-    private void sendReplyNotification(String json) {
-        try {
-            rocketMQTemplate.convertAndSend("comment-reply-topic", json);
-            log.info("评论回复通知已发送: {}", json);
-        } catch (Exception e) {
-            log.error("发送评论回复通知失败", e);
-        }
     }
 
     /**

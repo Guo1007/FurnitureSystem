@@ -8,7 +8,6 @@ import cn.hutool.core.util.RandomUtil;
 import cn.hutool.core.util.StrUtil;
 import cn.hutool.http.useragent.UserAgent;
 import cn.hutool.http.useragent.UserAgentUtil;
-import cn.hutool.json.JSONUtil;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import gcy.system.entity.dto.*;
 import gcy.system.entity.pojo.IconReviewLog;
@@ -19,6 +18,7 @@ import gcy.system.integration.EmailService;
 import gcy.system.mapper.IconReviewLogMapper;
 import gcy.system.mapper.NicknameReviewLogMapper;
 import gcy.system.mapper.UserMapper;
+import gcy.system.service.AiReviewAsyncService;
 import gcy.system.service.IUserService;
 import gcy.system.utils.AfterCommit;
 import gcy.system.utils.PasswordUtil;
@@ -27,7 +27,6 @@ import gcy.system.utils.RegexUtils;
 import gcy.system.utils.UserHolder;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.apache.rocketmq.spring.core.RocketMQTemplate;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Service;
@@ -61,7 +60,7 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements IU
 
     private final EmailService emailService;
 
-    private final RocketMQTemplate rocketMQTemplate;
+    private final AiReviewAsyncService aiReviewAsyncService;
 
     private final NicknameReviewLogMapper nicknameReviewLogMapper;
 
@@ -498,7 +497,7 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements IU
 
         // 昵称变更：发送 AI 审核消息（事务提交后再发，避免消费者读到未提交数据）
         if (nicknameChanged) {
-            AfterCommit.run(() -> sendNicknameReviewMq(userId, newNickname));
+            AfterCommit.run(() -> aiReviewAsyncService.reviewNicknameAsync(userId, newNickname));
         }
 
         User updatedUser = getById(userId);
@@ -509,21 +508,6 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements IU
         String setKey = LOGIN_USER_TOKENS_SET + userId;
         stringRedisTemplate.expire(setKey, LOGIN_USER_TTL, TimeUnit.SECONDS);
         return Result.ok();
-    }
-
-    /**
-     * 发送昵称 AI 审核消息到 RocketMQ。
-     */
-    private void sendNicknameReviewMq(Long userId, String nickname) {
-        try {
-            Map<String, Object> msg = new HashMap<>();
-            msg.put("userId", userId);
-            msg.put("nickname", nickname);
-            rocketMQTemplate.convertAndSend("nickname-review-topic", JSONUtil.toJsonStr(msg));
-            log.info("昵称审核消息已发送: userId={}, nickname={}", userId, nickname);
-        } catch (Exception e) {
-            log.error("发送昵称审核消息失败: userId={}", userId, e);
-        }
     }
 
     /**

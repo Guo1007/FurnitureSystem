@@ -1,6 +1,5 @@
 package gcy.system.service.Impl;
 
-import cn.hutool.json.JSONUtil;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
@@ -10,14 +9,13 @@ import gcy.system.entity.pojo.*;
 import gcy.system.entity.vo.CommentAppendVO;
 import gcy.system.entity.vo.CommentVO;
 import gcy.system.exception.BusinessException;
-import gcy.system.listener.AiReviewConsumer.AiReviewMessage;
 import gcy.system.mapper.*;
+import gcy.system.service.AiReviewAsyncService;
 import gcy.system.service.ICommentService;
 import gcy.system.utils.AfterCommit;
 import gcy.system.utils.OrderStatus;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.apache.rocketmq.spring.core.RocketMQTemplate;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -53,7 +51,7 @@ public class CommentServiceImpl implements ICommentService {
 
     private final NotificationMapper notificationMapper;
 
-    private final RocketMQTemplate rocketMQTemplate;
+    private final AiReviewAsyncService aiReviewAsyncService;
 
     /**
      * 分页查询商品的评价列表，含当前用户点赞状态与追评。
@@ -181,8 +179,9 @@ public class CommentServiceImpl implements ICommentService {
             // 软删除后再次评价会被 uk_order_user_goods 唯一索引拦截
             throw new BusinessException("您已评价过该商品");
         }
-        // 发送AI自动审核消息（异步，不阻塞用户请求）
-        sendAiReviewMessage("goods_comment", comment.getId());
+        // 事务提交后异步触发 AI 自动审核（不阻塞用户请求）
+        Long commentId = comment.getId();
+        AfterCommit.run(() -> aiReviewAsyncService.reviewGoodsCommentAsync(commentId));
         log.info("发表评价: commentId={}, orderId={}, goodsId={}, userId={}",
                 comment.getId(), comment.getOrderId(), comment.getGoodsId(), userId);
         List<OrderItem> orderItems = orderItemMapper.selectList(
@@ -238,8 +237,9 @@ public class CommentServiceImpl implements ICommentService {
             log.debug("追评序号冲突: mainCommentId={}", append.getMainCommentId());
             throw new BusinessException("操作繁忙，请稍后重试");
         }
-        // 发送AI自动审核消息（异步，不阻塞用户请求）
-        sendAiReviewMessage("comment_append", append.getId());
+        // 事务提交后异步触发 AI 自动审核（不阻塞用户请求）
+        Long appendId = append.getId();
+        AfterCommit.run(() -> aiReviewAsyncService.reviewCommentAppendAsync(appendId));
         goodsCommentMapper.update(null,
                 new LambdaUpdateWrapper<GoodsComment>()
                         .eq(GoodsComment::getId, append.getMainCommentId())
@@ -349,30 +349,5 @@ public class CommentServiceImpl implements ICommentService {
                 new LambdaUpdateWrapper<Order>()
                         .eq(Order::getId, orderId)
                         .set(Order::getStatus, targetStatus));
-    }
-
-    /**
-     * 发送 AI 审核消息到 MQ（type: goods_comment / comment_append / review_comment）；
-     * 失败仅记日志，不阻塞主流程（审核为异步增强）。
-     */
-    private void sendAiReviewMessage(String type, Long id) {
-        try {
-            AiReviewMessage msg = new AiReviewMessage(type, id);
-            String json = JSONUtil.toJsonStr(msg);
-            // 事务未提交就发 MQ，消费者可能查不到这条记录；一旦回滚，消息更是不可能撤回。
-            // 统一走 AfterCommit（提交后发送，无事务时立即发送）。
-            AfterCommit.run(() -> doSendAiReviewMessage(json, type, id));
-        } catch (Exception e) {
-            log.error("发送AI审核消息失败: type={}, id={}", type, id, e);
-        }
-    }
-
-    private void doSendAiReviewMessage(String json, String type, Long id) {
-        try {
-            rocketMQTemplate.convertAndSend("comment-auto-review-topic", json);
-            log.debug("AI审核消息已发送: type={}, id={}", type, id);
-        } catch (Exception e) {
-            log.error("发送AI审核消息失败: type={}, id={}", type, id, e);
-        }
     }
 }
