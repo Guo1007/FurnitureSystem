@@ -1,6 +1,6 @@
 # 家具商城 · API 接口文档
 
-> **版本**：v1.5.1　|　**作者**：郭名城　|　**文档类型**：在线接口文档（Knife4j）
+> **版本**：v1.6.0　|　**作者**：郭名城　|　**文档类型**：在线接口文档（Knife4j）
 
 ---
 
@@ -42,8 +42,8 @@
 | 后端框架 | Spring Boot 3、Spring Security、springdoc-openapi |
 | 认证 | **自定义 Token + Redis 会话**（非 JWT，详见 4.2） |
 | ORM | MyBatis-Plus |
-| 缓存/中间件 | Redis、Redisson（分布式锁）、**Lua 原子计数（领券防超发）** |
-| 消息队列 | RocketMQ（订单邮件、评论回复通知、**昵称 AI 审核任务**） |
+| 缓存/中间件 | Redis Stack（Cache-Aside 缓存、会话、轻量防重锁 `SET NX EX`、RAG 向量检索） |
+| 异步与调度 | Spring `@Async` 隔离线程池 + `@Scheduled`（邮件、评论回复通知、**评价/昵称 AI 审核及漏审兜底**） |
 | 对象存储 | 阿里云 OSS（图片/视频上传） |
 | AI | LangChain4j + OpenAI 兼容模型 + RAG |
 | 接口文档 | Knife4j 4.x + springdoc 2.x |
@@ -104,10 +104,11 @@ Authorization: Bearer <token>
 | 7 | 退款审核中 |
 | 8 | 已退款 |
 
-> **状态自动流转（三个定时任务，均带 Redisson 分布式锁）**
+> **状态自动流转与兜底（定时任务，底层状态更新均采用 DB CAS 幂等）**
 > - `OrderTimeoutScheduler`：待支付超过 `payment-timeout-minutes`（默认 1440 分钟 = 24h）自动取消并释放库存
 > - `AutoReceiveScheduler`：已发货满 `order.auto-receive-days`（默认 10 天）自动确认收货 → 已完成
 > - `StockAlertScheduler`：每天 10:00 / 18:00 扫描低库存并推送告警
+> - `AiReviewCompensationScheduler`：每 5 分钟扫描滞留待审核的评价/追评/回复/昵称记录并自动补审
 >
 > 前端在订单列表与详情会明确展示「系统将于 X 自动确认收货」，避免用户对系统行为无感知。
 
@@ -119,8 +120,7 @@ Authorization: Bearer <token>
 
 - JDK 17+
 - MySQL 8.x
-- Redis
-- RocketMQ
+- Redis Stack（含 RediSearch，用于缓存、会话及 AI 知识库向量检索）
 - 阿里云 OSS（可选，用于文件上传）
 
 ### 5.2 常用调试流程
@@ -140,6 +140,7 @@ Authorization: Bearer <token>
 
 | 版本 | 日期 | 说明 |
 |------|------|------|
+| v1.6.0 | 2026-12-07 | **架构精简去过度设计**：移除 RocketMQ 与 Redisson 重型中间件依赖；评价/昵称 AI 审核与评论回复通知改为 Spring `@Async` 隔离线程池 + 漏审定时兜底；商品/分类缓存简化为标准 `Cache-Aside`（随机 TTL + 空值防穿透）；领券计数回归 MySQL `coupon.claimed_count` 条件更新 CAS；下单/领券防重收敛为轻量 `SimpleRedisLock` |
 | v1.5.1 | 2026-10-08 | **折扣券每单限用 1 张**：比例型券叠加为乘方衰减（两张 8 折 = 6.4 折、三张 = 5.12 折），让利随订单金额放大且运营无法预估，故折扣券之间不开放叠加（仍可与满减券／无门槛券同用）；后端 `validateCoupons` 硬拦截，前端选券弹窗同步置灰并给出原因 |
 | v1.5.0 | 2026-09-30 | **修正认证说明**：明确系统为自定义 Token + Redis 会话（非 JWT）；新增**发货后自动确认收货**（可配天数，前端同步提示）；新增**优惠券叠加规则配置**（最大叠加张数 / 总抵扣上限，后台可配）；新增昵称/头像审核、通知设置、操作日志等模块说明；修复全站跨域 403 |
 | v1.4.0 | 2026-09-24 | 接入**支付宝支付**（沙箱电脑网站支付、预下单、异步回调验签+幂等+金额核对、支付成功自动跳转、管理端查看支付流水）；新增**优惠券叠加**（券支持可叠加/不可叠加，下单可组合多张可叠加券） |

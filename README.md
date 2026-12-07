@@ -42,10 +42,9 @@
 |-----------|---------------------------------------------------------------------|
 | **后端**    | Spring Boot 3.5 · Java 17 · MyBatis-Plus · Spring Security          |
 | **前端**    | Vue 3 · Vite 5 · Element Plus · Tailwind CSS 4 · Pinia · Vue Router |
-| **数据库**   | MySQL 8.0 · Redis 7                                                 |
-| **分布式锁**  | Redisson（看门狗机制，支持多实例部署）                                              |
-| **消息队列**  | RocketMQ 4.9（订单状态流转、库存告警、邮件通知异步解耦）                                   |
-| **AI 能力** | LangChain4j · 通义千问 qwen3.7-flash（流式对话 + RAG 知识库检索）                 |
+| **数据库**   | MySQL 8.0 · Redis Stack 7（缓存、会话、防重锁、RAG 向量库）                        |
+| **异步与调度** | Spring `@Async` 隔离线程池（`CallerRunsPolicy`）· `@Scheduled` 定时任务          |
+| **AI 能力** | LangChain4j · 通义千问（流式对话 + RAG 知识库检索 + 内容/昵称自动审核）            |
 | **对象存储**  | 阿里云 OSS（家具图片上传）                                                     |
 | **邮件**    | Spring Mail + Thymeleaf 模板（验证码、订单通知、库存告警）                           |
 | **接口文档** | Knife4j 4.5 · springdoc 2.8（首页自定义 Markdown 文档）                        |
@@ -72,19 +71,18 @@ FurnitureSystem/
 │   ├── ai/                 # AI 智能客服模块（AiService、RAG 检索、工具、对话接口）
 │   └── system/             # 业务模块
 │       ├── aspect/         # 操作日志切面（含密码脱敏）
-│       ├── config/         # 全局配置（Security、Redisson、异常、MyBatis、Knife4j）
+│       ├── config/         # 全局配置（Security、线程池、异常、MyBatis、Knife4j）
 │       ├── controller/     # 用户端 Controller
 │       ├── controller/admin/ # 管理后台 Controller
 │       ├── entity/         # 实体类（POJO / DTO / VO）
 │       ├── exception/      # 业务异常
 │       ├── integration/    # 外部集成（EmailService、OssService）
-│       ├── listener/       # RocketMQ 消息监听器
 │       ├── mapper/         # MyBatis-Plus Mapper
 │       │   └── admin/      # 管理后台专用 Mapper
 │       ├── security/       # Token 认证 + Spring Security
-│       ├── service/        # 业务逻辑层（Impl、admin）
-│       ├── task/           # 定时任务（订单超时取消、自动确认收货、库存预警、AI 心跳）
-│       └── utils/          # 工具类（Redis 常量、校验、密码加密、JVM 锁）
+│       ├── service/        # 业务逻辑层（Impl、admin、AI 异步审核与回复通知）
+│       ├── task/           # 定时任务（订单超时取消、自动确认收货、库存预警、AI 审核漏审兜底）
+│       └── utils/          # 工具类（Redis 常量、轻量防重锁、AfterCommit、校验、密码加密）
 ├── src/main/resources/
 │   ├── knife4jDoc/         # Knife4j 首页 Markdown 文档（home.md）
 │   └── content/            # AI RAG 知识库文档
@@ -192,7 +190,6 @@ npm run dev
 | `MAIL_PORT`           | SMTP 端口                      | 否           |
 | `MAIL_USERNAME`       | 邮件发送账号                      | 否           |
 | `MAIL_PASSWORD`       | 邮件授权码                       | 否           |
-| `ROCKETMQ_NAME_SERVER`| RocketMQ NameServer 地址        | 否           |
 | `ALIPAY_APP_ID`       | 支付宝沙箱/正式应用 AppID         | 支付功能需     |
 | `ALIPAY_APP_PRIVATE_KEY`| 支付宝应用私钥（签名）             | 支付功能需     |
 | `ALIPAY_ALIPAY_PUBLIC_KEY`| 支付宝公钥（回调验签）            | 支付功能需     |
@@ -201,12 +198,12 @@ npm run dev
 
 ## 🏗 架构设计要点
 
-- **分布式锁**：订单操作、缓存重建等关键流程使用 Redisson 分布式锁（看门狗自动续期），支持多实例水平扩展
-- **异步解耦**：订单状态变更、库存告警、邮件通知通过 RocketMQ 消息队列异步处理；评论回复通知**事务提交后再发送 + 消费端幂等去重**
-- **缓存策略**：家具详情使用 Cache-Aside 模式 + 分布式锁防击穿 + 空值缓存防穿透。家具分类缓存带 TTL 过期
+- **并发与防重控制**：库存扣减（`WHERE stock >= qty`）、优惠券限量扣减与订单状态机流转均采用数据库原子条件更新（CAS）；用户下单与领券外层辅以基于 `StringRedisTemplate` 的轻量防重锁（`SimpleRedisLock`，`SET NX EX` + Lua 安全释放），并通过 `TransactionTemplate` 保证「先提交事务再释放锁」
+- **异步解耦与兜底**：邮件发送、评价/追评/回复/昵称的 AI 自动审核与评论回复站内信统一使用 Spring `@Async` 隔离线程池（`CallerRunsPolicy`）+ `AfterCommit` 事务提交后触发；AI 审核辅以 `AiReviewCompensationScheduler` 每 5 分钟扫描滞留待审记录兜底补审，无需额外运维消息队列中间件
+- **缓存策略**：家具详情与家具分类均采用标准 `Cache-Aside` 策略（基础 TTL + 随机抖动防雪崩 + 短 TTL 空值缓存防穿透）；商品编辑、规格更新及下单扣库存后通过 `AfterCommit` 在事务提交后失效对应缓存
 - **订单状态机**：待支付(0) → 已支付(1) → 已发货(2) → 已完成(3)/已评价(5)，支持取消(4)，**退款链路 申请(6) → 审核(7) → 已退款(8)**。状态变更使用乐观锁（CAS）；24 小时未支付自动取消并释放库存；**发货满 `order.auto-receive-days`（默认 10 天）自动确认收货（`AutoReceiveScheduler`，每小时）**
 - **Token 认证**：**自定义 Token 认证（非 JWT）**，Redis Hash 存储用户态，前后端分离无状态鉴权；**多端会话按端类型互踢（PC/移动端可并存，同端后者顶前者，被顶设备返回差异提示）**，改密/注销可一键清空该用户全部会话
-- **优惠券**：领券用 **Redis Lua 原子计数**防并发超发、写库失败回滚计数；下单校验门槛/适用范围/采用 `expire_time` **实时过期判定**（不依赖懒纠正的状态位），**支持多张券组合（可叠加/不可叠加规则：可叠加券可多张同用、不可叠加券只能单用且不能与其它券共存，服务端校验）**，**叠加张数与总抵扣上限抽为 `coupon_rule_config` 后台配置（读不到配置自动回落内置默认值，绝不阻断下单）**，取消/超时/退款自动归还；分类券按**该分类商品小计**而非整单金额校验门槛与抵扣；核销带 `status=0` 的 CAS 并校验影响行数，杜绝「一券多用」。`user_coupon` 只在读"我的券"时按 `expire_time` 懒纠正过期状态（仅影响展示，不影响抵扣安全）
+- **优惠券**：领券以 MySQL 为单一事实来源（`coupon.claimed_count` 条件更新 CAS 防超发 + 同事务校验每人限领并写入 `user_coupon`，外层用户级防重锁防双击），彻底消除缓存/数据库双写漂移；下单校验门槛/适用范围/采用 `expire_time` **实时过期判定**（不依赖懒纠正的状态位），**支持多张券组合（可叠加/不可叠加规则：可叠加券可多张同用、不可叠加券只能单用且不能与其它券共存，服务端校验）**，**叠加张数与总抵扣上限抽为 `coupon_rule_config` 后台配置（读不到配置自动回落内置默认值，绝不阻断下单）**，取消/超时/退款自动归还；分类券按**该分类商品小计**而非整单金额校验门槛与抵扣；核销带 `status=0` 的 CAS 并校验影响行数，杜绝「一券多用」。`user_coupon` 只在读"我的券"时按 `expire_time` 懒纠正过期状态（仅影响展示，不影响抵扣安全）
 - **支付宝支付**：沙箱/正式环境可切换，电脑网站支付，`pageExecute` 生成收银台表单；异步回调**验签(RSA2) + 幂等去重 + 金额核对**后仅由回调把订单置为已支付（前端轮询自动确认），支付流水台账可查
 - **安全加固**：登录/改密码失败 5 次锁定 5 分钟；订单评价/删除等接口校验归属防越权；操作日志密码字段脱敏；完整 token 不入日志；改绑邮箱需新邮箱验证码
 - **RAG 智能客服**：基于 LangChain4j + Redis 向量数据库，结合通义千问大模型，实现家具知识库问答，支持流式响应与商品卡片推荐
@@ -216,7 +213,7 @@ npm run dev
 - **通知系统**：公告与用户状态分离（UserNotification 表），管理员删除公告不影响用户已收到的通知，用户可独立删除自己视角的通知
 - **接口文档**：Knife4j 4.5 + springdoc 2.8，首页自定义 Markdown 文档（`src/main/resources/knife4jDoc/home.md`）
 - **统一响应格式**：`Result` 类使用 `msg` 统一承载成功/失败消息，`data` 仅承载业务数据，前端统一优先使用后端返回的 `res.msg`；网络层错误由 Axios 拦截器统一处理，避免重复弹窗
-- **Docker 编排**：MySQL / Redis / RocketMQ / 后端 / 前端五容器编排，开箱即用
+- **Docker 编排**：MySQL / Redis Stack / 后端 / 前端四容器精简编排，开箱即用
 
 ## 📄 License
 
