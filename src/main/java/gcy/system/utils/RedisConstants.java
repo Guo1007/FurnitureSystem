@@ -150,7 +150,7 @@ public final class RedisConstants {
      */
     public static final Long CACHE_NULL_TTL = 2L;
 
-    // ==================== 订单锁 ====================
+    // ==================== 轻量防重锁 ====================
 
     /**
      * 下单锁（防用户双击），后接 userId
@@ -158,31 +158,9 @@ public final class RedisConstants {
     public static final String ORDER_CREATE_KEY = "lock:order:create:";
 
     /**
-     * 超时取消定时任务锁（全局单实例执行）
+     * 领券用户级防重锁，后接 couponId:userId（防同一用户并发双击）
      */
-    public static final String ORDER_TIMEOUT_TASK_KEY = "lock:order:timeout:task";
-
-    /**
-     * 库存预警定时任务锁（全局单实例执行）
-     */
-    public static final String STOCK_ALERT_TASK_KEY = "lock:stock:alert:task";
-
-    /**
-     * 自动确认收货定时任务锁（全局单实例执行）
-     */
-    public static final String ORDER_AUTO_RECEIVE_TASK_KEY = "lock:order:autoReceive:task";
-
-    // ==================== 优惠券 ====================
-
-    /**
-     * 优惠券已领取计数，后接 couponId。用于并发领券的 Lua 原子扣减与已领数量展示。
-     */
-    public static final String COUPON_COUNT_KEY = "coupon:count:";
-
-    /**
-     * 用户已领某券数量，后接 couponId:userId
-     */
-    public static final String COUPON_USER_COUNT_KEY = "coupon:user:";
+    public static final String COUPON_CLAIM_LOCK_KEY = "lock:coupon:claim:";
 
     // ==================== AI / 向量 ====================
 

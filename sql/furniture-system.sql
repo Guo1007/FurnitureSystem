@@ -106,6 +106,7 @@ CREATE TABLE `coupon`  (
   `scope` tinyint NOT NULL DEFAULT 0 COMMENT '适用范围：0-全场，1-按分类',
   `type_id` bigint NULL DEFAULT NULL COMMENT 'scope=1时的家具分类ID（可空）',
   `total_count` int NULL DEFAULT NULL COMMENT '发放总量（NULL表示不限）',
+  `claimed_count` int NOT NULL DEFAULT 0 COMMENT '已领取数量（公开领取通过条件更新原子递增）',
   `per_user_limit` int NOT NULL DEFAULT 1 COMMENT '每人限领数',
   `claim_start` datetime NULL DEFAULT NULL COMMENT '领取开始时间（NULL表示不限领取时间）',
   `claim_end` datetime NULL DEFAULT NULL COMMENT '领取结束时间（NULL表示不限领取时间）',
@@ -127,11 +128,11 @@ CREATE TABLE `coupon`  (
 -- ----------------------------
 -- Records of coupon
 -- ----------------------------
-INSERT INTO `coupon` VALUES (1, '惊喜满减券', 1, 500.00, 20.00, 0.80, NULL, 0, NULL, NULL, 1, NULL, NULL, 2, NULL, NULL, 30, 0, 30, 1, 1, 1, 0, '2026-09-24 10:50:56', '2026-09-24 10:57:51');
-INSERT INTO `coupon` VALUES (2, '惊喜无门槛券', 3, 0.00, 10.00, 0.80, NULL, 0, NULL, NULL, 5, NULL, NULL, 2, NULL, NULL, 30, 0, 30, 1, 1, 1, 0, '2026-09-24 10:52:38', '2026-09-30 16:12:21');
-INSERT INTO `coupon` VALUES (3, '惊喜折扣券', 2, 0.00, 0.00, 0.90, 500.00, 0, NULL, NULL, 1, NULL, NULL, 2, NULL, NULL, 30, 0, 30, 0, 1, 1, 0, '2026-09-24 10:53:03', '2026-09-24 10:53:03');
-INSERT INTO `coupon` VALUES (4, '折扣券', 2, 0.00, 0.00, 0.95, 500.00, 0, NULL, NULL, 1, NULL, NULL, 2, NULL, NULL, 7, 0, 30, 0, 1, 1, 0, '2026-10-09 11:44:36', '2026-10-09 11:44:36');
-INSERT INTO `coupon` VALUES (6, '惊喜券', 1, 500.00, 50.00, 0.80, NULL, 0, NULL, NULL, 1, NULL, NULL, 2, NULL, NULL, 7, 0, 30, 0, 2, 1, 0, '2026-10-09 17:40:42', '2026-10-09 17:40:42');
+INSERT INTO `coupon` VALUES (1, '惊喜满减券', 1, 500.00, 20.00, 0.80, NULL, 0, NULL, NULL, 1, 1, NULL, NULL, 2, NULL, NULL, 30, 0, 30, 1, 1, 1, 0, '2026-09-24 10:50:56', '2026-09-24 10:57:51');
+INSERT INTO `coupon` VALUES (2, '惊喜无门槛券', 3, 0.00, 10.00, 0.80, NULL, 0, NULL, NULL, 5, 5, NULL, NULL, 2, NULL, NULL, 30, 0, 30, 1, 1, 1, 0, '2026-09-24 10:52:38', '2026-09-30 16:12:21');
+INSERT INTO `coupon` VALUES (3, '惊喜折扣券', 2, 0.00, 0.00, 0.90, 500.00, 0, NULL, NULL, 1, 1, NULL, NULL, 2, NULL, NULL, 30, 0, 30, 0, 1, 1, 0, '2026-09-24 10:53:03', '2026-09-24 10:53:03');
+INSERT INTO `coupon` VALUES (4, '折扣券', 2, 0.00, 0.00, 0.95, 500.00, 0, NULL, NULL, 1, 1, NULL, NULL, 2, NULL, NULL, 7, 0, 30, 0, 1, 1, 0, '2026-10-09 11:44:36', '2026-10-09 11:44:36');
+INSERT INTO `coupon` VALUES (6, '惊喜券', 1, 500.00, 50.00, 0.80, NULL, 0, NULL, NULL, 0, 1, NULL, NULL, 2, NULL, NULL, 7, 0, 30, 0, 2, 1, 0, '2026-10-09 17:40:42', '2026-10-09 17:40:42');
 
 -- ----------------------------
 -- Table structure for coupon_rule_config

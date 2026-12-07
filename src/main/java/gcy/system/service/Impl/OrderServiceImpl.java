@@ -26,11 +26,10 @@ import gcy.system.service.admin.AdminNotifyService;
 import gcy.system.service.admin.Impl.NotifySettingServiceImpl;
 import gcy.system.utils.AfterCommit;
 import gcy.system.utils.OrderEmailUtil;
+import gcy.system.utils.SimpleRedisLock;
 import gcy.system.utils.UserHolder;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.redisson.api.RLock;
-import org.redisson.api.RedissonClient;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -42,7 +41,6 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.LocalDateTime;
 import java.util.*;
-import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 import static gcy.system.utils.OrderStatus.*;
@@ -51,7 +49,7 @@ import static gcy.system.utils.RedisConstants.ORDER_CREATE_KEY;
 
 /**
  * 订单服务实现。
- * Redisson 分布式锁防止重复下单；状态变更统一用 CAS 乐观锁保证并发安全。
+ * 轻量 Redis 防重锁防止重复下单；状态变更统一用 CAS 乐观锁保证并发安全。
  *
  * @author 郭名城
  * @date 2026-07-30
@@ -85,7 +83,7 @@ public class OrderServiceImpl extends ServiceImpl<OrderMapper, Order> implements
 
     private final UserCouponMapper userCouponMapper;
 
-    private final RedissonClient redissonClient;
+    private final SimpleRedisLock simpleRedisLock;
 
     /**
      * 发货后自动确认收货的天数，取自 {@code order.auto-receive-days}（与 AutoReceiveScheduler 同源）。
@@ -118,23 +116,22 @@ public class OrderServiceImpl extends ServiceImpl<OrderMapper, Order> implements
         UserDTO user = UserHolder.getUser();
         Long userId = user.getId();
         String lockKey = ORDER_CREATE_KEY + userId;
-        RLock lock = redissonClient.getLock(lockKey);
-        boolean locked;
+        String lockToken;
         try {
-            locked = lock.tryLock(5, TimeUnit.SECONDS);
+            lockToken = simpleRedisLock.tryLock(lockKey, 5000L, 30L);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             log.error("获取下单锁被中断: userId={}", userId, e);
             return Result.fail("系统繁忙，请稍后重试");
         }
-        if (!locked) {
+        if (lockToken == null) {
             return Result.fail("操作处理中，请勿重复提交");
         }
         try {
             // 事务在锁的内层开启：提交完成后 unlock 才执行
             return new TransactionTemplate(txManager).execute(status -> doCreateOrder(dto, userId));
         } finally {
-            lock.unlock();
+            simpleRedisLock.unlock(lockKey, lockToken);
         }
     }
 

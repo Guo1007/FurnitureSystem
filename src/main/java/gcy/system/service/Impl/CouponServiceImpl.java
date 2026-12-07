@@ -1,7 +1,6 @@
 package gcy.system.service.Impl;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
-import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import gcy.system.entity.dto.Result;
@@ -15,32 +14,31 @@ import gcy.system.mapper.UserCouponMapper;
 import gcy.system.mapper.UserMapper;
 import gcy.system.service.ICouponService;
 import gcy.system.utils.CouponUtil;
+import gcy.system.utils.SimpleRedisLock;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.data.redis.core.StringRedisTemplate;
-import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.stream.Collectors;
 
-import static gcy.system.utils.RedisConstants.COUPON_COUNT_KEY;
-import static gcy.system.utils.RedisConstants.COUPON_USER_COUNT_KEY;
+import static gcy.system.utils.RedisConstants.COUPON_CLAIM_LOCK_KEY;
 
 /**
  * 用户端优惠券服务实现。
  * <p>
- * 领取采用 Redis Lua 原子扣减：在单条脚本内完成「查已领数量 → 校验上限/总量 → 自增」，
- * 避免并发超发；写库失败时回滚 Redis 计数作为兜底。
+ * 领券以 MySQL 作为单一事实来源：外层用轻量用户级防重锁避免同一用户并发双击绕过限领，
+ * 内层在同一数据库事务内执行 {@code UPDATE coupon SET claimed_count = claimed_count + 1 WHERE ...}
+ * 条件更新防超发并写入 {@code user_coupon}，任一步失败自动回滚，零缓存双写漂移。
  * </p>
  *
  * @author 郭名城
@@ -51,42 +49,23 @@ import static gcy.system.utils.RedisConstants.COUPON_USER_COUNT_KEY;
 @RequiredArgsConstructor
 public class CouponServiceImpl implements ICouponService {
 
+    private static final long CLAIM_LOCK_LEASE_SECONDS = 10L;
+
     private final CouponMapper couponMapper;
 
     private final UserCouponMapper userCouponMapper;
 
     private final UserMapper userMapper;
 
-    private final StringRedisTemplate stringRedisTemplate;
+    private final SimpleRedisLock simpleRedisLock;
 
-    /**
-     * 领取 Lua 脚本：返回 1 成功，-1 已领完，-2 已达用户限制。
-     */
-    private static final String CLAIM_LUA =
-            "local count = tonumber(redis.call('GET', KEYS[1]) or '0');" +
-                    "local total = tonumber(ARGV[1]);" +
-                    "if total > 0 and count >= total then return -1 end;" +
-                    "local uc = tonumber(redis.call('GET', KEYS[2]) or '0');" +
-                    "local limit = tonumber(ARGV[2]);" +
-                    "if uc >= limit then return -2 end;" +
-                    "redis.call('SET', KEYS[1], count + 1);" +
-                    "redis.call('SET', KEYS[2], uc + 1);" +
-                    "return 1;";
-
-    /**
-     * 领取 Lua 脚本对象（静态块初始化，与项目内 GET_AND_DEL_SCRIPT 同惯例）
-     */
-    private static final DefaultRedisScript<Long> CLAIM_SCRIPT;
-
-    static {
-        CLAIM_SCRIPT = new DefaultRedisScript<>(CLAIM_LUA, Long.class);
-    }
+    private final PlatformTransactionManager txManager;
 
     // ==================== 可领券列表 ====================
 
     @Override
     public Result getClaimableList(Long userId) {
-        // 定向发放券（issue_type=1）不进领券中心，也不参与公开限量/限领计数。
+        // 定向发放券（issue_type=2）不进领券中心，也不参与公开限量/限领计数。
         List<Coupon> coupons = couponMapper.selectList(new LambdaQueryWrapper<Coupon>()
                 .eq(Coupon::getStatus, 1)
                 .eq(Coupon::getIssueType, 1)
@@ -103,16 +82,17 @@ public class CouponServiceImpl implements ICouponService {
                 .stream()
                 .collect(Collectors.groupingBy(UserCoupon::getCouponId, Collectors.counting()));
 
-        // 全局已领数量：一次 multiGet + 一次 GROUP BY 回源
-        Map<Long, Long> claimed = batchClaimedCount(coupons);
-
         List<CouponItemVO> result = coupons.stream()
                 .map(c -> toClaimableVO(c, userClaimed.getOrDefault(c.getId(), 0L), regDays,
-                        claimed.getOrDefault(c.getId(), 0L)))
+                        claimedCountOf(c)))
                 .filter(Objects::nonNull) // 过滤掉不满足人群的券
                 .collect(Collectors.toList());
 
         return Result.ok(result);
+    }
+
+    private long claimedCountOf(Coupon c) {
+        return c.getClaimedCount() == null ? 0L : c.getClaimedCount().longValue();
     }
 
     private CouponItemVO toClaimableVO(Coupon c, Long userClaimedCount, int regDays, long claimedCount) {
@@ -132,7 +112,7 @@ public class CouponServiceImpl implements ICouponService {
         vo.setPerUserLimit(c.getPerUserLimit());
         vo.setClaimedCount((int) claimedCount);
         vo.setState(state);
-        vo.setStateText(stateText(state, c));
+        vo.setStateText(stateText(state, c, claimedCount));
         return vo;
     }
 
@@ -143,7 +123,7 @@ public class CouponServiceImpl implements ICouponService {
         if (!matchTarget(c, regDays)) {
             return 4;
         }
-        // totalCount <= 0 视为「不限量」，与领取 Lua 脚本的 total > 0 判定保持一致。
+        // totalCount <= 0 视为「不限量」，与数据库 CAS 条件保持一致。
         long totalCount = c.getTotalCount() == null ? 0L : c.getTotalCount().longValue();
         if (totalCount > 0 && claimedCount >= totalCount) {
             return 2; // 已领完
@@ -285,10 +265,23 @@ public class CouponServiceImpl implements ICouponService {
     // ==================== 领取 ====================
 
     @Override
-    @Transactional(rollbackFor = Exception.class)
     public Result claim(Long userId, Long couponId) {
+        String lockKey = COUPON_CLAIM_LOCK_KEY + couponId + ":" + userId;
+        String lockToken = simpleRedisLock.tryLock(lockKey, CLAIM_LOCK_LEASE_SECONDS);
+        if (lockToken == null) {
+            return Result.fail("领取处理中，请勿重复点击");
+        }
+        try {
+            // 事务收在锁内层：保证提交完成后再释放防重锁
+            return new TransactionTemplate(txManager).execute(status -> doClaim(userId, couponId));
+        } finally {
+            simpleRedisLock.unlock(lockKey, lockToken);
+        }
+    }
+
+    private Result doClaim(Long userId, Long couponId) {
         Coupon c = couponMapper.selectById(couponId);
-        if (c == null || c.getDeleted() != null && c.getDeleted() == 1) {
+        if (c == null || (c.getDeleted() != null && c.getDeleted() == 1)) {
             return Result.fail("优惠券不存在");
         }
         if (c.getStatus() != null && c.getStatus() == 0) {
@@ -309,46 +302,28 @@ public class CouponServiceImpl implements ICouponService {
             return Result.fail(targetText(c));
         }
 
-        // Redis Lua 原子扣减
-        String countKey = COUPON_COUNT_KEY + couponId;
-        String userKey = COUPON_USER_COUNT_KEY + couponId + ":" + userId;
-        // Redis 计数缺失时回种 DB 已领数，避免 Redis 被清空后超发
-        if (stringRedisTemplate.opsForValue().get(countKey) == null) {
-            long dbCount = userCouponMapper.selectCount(new LambdaQueryWrapper<UserCoupon>()
-                    .eq(UserCoupon::getCouponId, couponId));
-            stringRedisTemplate.opsForValue().setIfAbsent(countKey, String.valueOf(dbCount));
-        }
-        // 用户限领计数同样要回种：否则 Redis 重启后限领计数归零，「每人限领 N 张」退化为无限领。
-        if (stringRedisTemplate.opsForValue().get(userKey) == null) {
-            long dbUserCount = userCouponMapper.selectCount(new LambdaQueryWrapper<UserCoupon>()
-                    .eq(UserCoupon::getCouponId, couponId)
-                    .eq(UserCoupon::getUserId, userId));
-            stringRedisTemplate.opsForValue().setIfAbsent(userKey, String.valueOf(dbUserCount));
-        }
-        Long total = c.getTotalCount() == null ? 0L : c.getTotalCount().longValue();
-        Long limit = c.getPerUserLimit() == null ? 1L : c.getPerUserLimit().longValue();
-        Long res = stringRedisTemplate.execute(CLAIM_SCRIPT, List.of(countKey, userKey),
-                String.valueOf(total), String.valueOf(limit));
-        if (res == null || res != 1L) {
-            return Result.fail(res == null || res == -1L ? "已被领取完" : "已达每人限领次数");
+        // 每人限领校验（外层用户+券级防重锁保证同一用户串行检查与落库）
+        int limit = c.getPerUserLimit() == null ? 1 : c.getPerUserLimit();
+        long userClaimed = userCouponMapper.selectCount(new LambdaQueryWrapper<UserCoupon>()
+                .eq(UserCoupon::getCouponId, couponId)
+                .eq(UserCoupon::getUserId, userId));
+        if (userClaimed >= limit) {
+            return Result.fail("已达每人限领次数");
         }
 
-        // 写库（领取记录）
+        // 数据库条件更新 CAS 防超发：与写入 user_coupon 位于同一事务，写失败自动整体回滚
+        int rows = couponMapper.incrementClaimedCount(couponId);
+        if (rows == 0) {
+            return Result.fail("已被领取完");
+        }
+
         UserCoupon uc = new UserCoupon();
         uc.setUserId(userId);
         uc.setCouponId(couponId);
         uc.setStatus(0);
         uc.setGotTime(now);
         uc.setExpireTime(resolveExpireTime(c, now));
-        try {
-            userCouponMapper.insert(uc);
-        } catch (Exception e) {
-            // 写表失败 → 回滚 Redis 计数兜底，避免计数虚高
-            log.error("领券写库失败，回滚Redis计数: couponId={}, userId={}", couponId, userId, e);
-            stringRedisTemplate.opsForValue().decrement(countKey);
-            stringRedisTemplate.opsForValue().decrement(userKey);
-            return Result.fail("领取失败，请稍后重试");
-        }
+        userCouponMapper.insert(uc);
         return Result.okMsg("领取成功");
     }
 
@@ -358,84 +333,6 @@ public class CouponServiceImpl implements ICouponService {
     }
 
     // ==================== 工具方法 ====================
-
-    private long getClaimedCount(Long couponId) {
-        String v = stringRedisTemplate.opsForValue().get(COUPON_COUNT_KEY + couponId);
-        if (v != null) {
-            return Long.parseLong(v);
-        }
-        // Redis 缺失时回退 DB 计数并回种
-        long count = userCouponMapper.selectCount(new LambdaQueryWrapper<UserCoupon>()
-                .eq(UserCoupon::getCouponId, couponId));
-        stringRedisTemplate.opsForValue().setIfAbsent(COUPON_COUNT_KEY + couponId, String.valueOf(count));
-        return count;
-    }
-
-    /**
-     * 批量取各券已领数量：一次 multiGet 拿齐，缺失的用一条 GROUP BY 回源后回种。
-     */
-    private Map<Long, Long> batchClaimedCount(List<Coupon> coupons) {
-        Map<Long, Long> result = new HashMap<>();
-        if (coupons == null || coupons.isEmpty()) {
-            return result;
-        }
-        List<Long> ids = coupons.stream().map(Coupon::getId).distinct().toList();
-        List<String> keys = ids.stream().map(id -> COUPON_COUNT_KEY + id).collect(Collectors.toList());
-
-        List<String> values = null;
-        try {
-            values = stringRedisTemplate.opsForValue().multiGet(keys);
-        } catch (Exception e) {
-            log.warn("优惠券已领计数批量读取失败，回退逐条读取: {}", e.getMessage());
-        }
-
-        List<Long> missed = new ArrayList<>();
-        for (int i = 0; i < ids.size(); i++) {
-            String v = values == null ? null : values.get(i);
-            if (v != null) {
-                try {
-                    result.put(ids.get(i), Long.parseLong(v));
-                    continue;
-                } catch (NumberFormatException ignore) {
-                    // 脏值当缺失处理
-                }
-            }
-            missed.add(ids.get(i));
-        }
-        if (missed.isEmpty()) {
-            return result;
-        }
-
-        // 单次 GROUP BY 回源，替代 N 次 COUNT(*)
-        Map<Long, Long> fromDb = new HashMap<>();
-        try {
-            QueryWrapper<UserCoupon> qw = new QueryWrapper<UserCoupon>()
-                    .select("coupon_id", "COUNT(*) AS cnt")
-                    .in("coupon_id", missed)
-                    .groupBy("coupon_id");
-            for (Map<String, Object> row : userCouponMapper.selectMaps(qw)) {
-                Object cid = row.get("coupon_id");
-                Object cnt = row.get("cnt");
-                if (cid instanceof Number && cnt instanceof Number) {
-                    fromDb.put(((Number) cid).longValue(), ((Number) cnt).longValue());
-                }
-            }
-        } catch (Exception e) {
-            log.warn("优惠券已领计数批量回源失败: {}", e.getMessage());
-        }
-
-        for (Long id : missed) {
-            long count = fromDb.getOrDefault(id, 0L);
-            result.put(id, count);
-            // 回种（只在缺失时写），与 getClaimedCount 单条路径语义一致
-            try {
-                stringRedisTemplate.opsForValue().setIfAbsent(COUPON_COUNT_KEY + id, String.valueOf(count));
-            } catch (Exception e) {
-                log.warn("优惠券已领计数回种失败: couponId={}, {}", id, e.getMessage());
-            }
-        }
-        return result;
-    }
 
     private int regDaysOf(Long userId) {
         User user = userMapper.selectById(userId);
@@ -465,10 +362,10 @@ public class CouponServiceImpl implements ICouponService {
         return CouponUtil.validText(c, "领取后");
     }
 
-    private String stateText(int state, Coupon c) {
+    private String stateText(int state, Coupon c, long claimedCount) {
         return switch (state) {
             case 1 -> "即将开始";
-            case 2 -> c.getTotalCount() != null && getClaimedCount(c.getId()) >= c.getTotalCount()
+            case 2 -> c.getTotalCount() != null && c.getTotalCount() > 0 && claimedCount >= c.getTotalCount()
                     ? "已领完" : "已结束";
             case 3 -> "已领取";
             default -> "可领";

@@ -21,7 +21,6 @@ import gcy.system.utils.CouponGrantScene;
 import gcy.system.utils.CouponUtil;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -30,8 +29,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.stream.Collectors;
-
-import static gcy.system.utils.RedisConstants.COUPON_COUNT_KEY;
 
 /**
  * 管理端优惠券服务实现。
@@ -45,8 +42,6 @@ import static gcy.system.utils.RedisConstants.COUPON_COUNT_KEY;
 public class CouponManageServiceImpl implements ICouponManageService {
 
     private final CouponMapper couponMapper;
-
-    private final StringRedisTemplate stringRedisTemplate;
 
     private final UserMapper userMapper;
 
@@ -68,11 +63,10 @@ public class CouponManageServiceImpl implements ICouponManageService {
     public Result add(AdminCouponFormDTO dto) {
         Coupon c = new Coupon();
         copyForm(dto, c);
+        c.setClaimedCount(0);
         c.setCreateTime(LocalDateTime.now());
         c.setUpdateTime(LocalDateTime.now());
         couponMapper.insert(c);
-        // 初始化领取计数（不存在则不覆盖）
-        stringRedisTemplate.opsForValue().setIfAbsent(COUPON_COUNT_KEY + c.getId(), "0");
         return Result.okMsg("新增成功");
     }
 
@@ -84,10 +78,10 @@ public class CouponManageServiceImpl implements ICouponManageService {
         }
         Coupon c = new Coupon();
         copyForm(dto, c);
+        c.setClaimedCount(exist.getClaimedCount() == null ? 0 : exist.getClaimedCount());
         c.setCreateTime(exist.getCreateTime());
         c.setUpdateTime(LocalDateTime.now());
         couponMapper.updateById(c);
-        stringRedisTemplate.opsForValue().setIfAbsent(COUPON_COUNT_KEY + c.getId(), "0");
         return Result.okMsg("修改成功");
     }
 

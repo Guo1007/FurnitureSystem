@@ -75,6 +75,11 @@ public class Coupon {
     private Integer totalCount;
 
     /**
+     * 已领取数量（公开领取通过数据库条件更新原子递增，作为单一事实来源）
+     */
+    private Integer claimedCount;
+
+    /**
      * 每人限领数
      */
     private Integer perUserLimit;
@@ -127,9 +132,8 @@ public class Coupon {
     /**
      * 发放方式：1-公开领取（用户在领券中心可领），2-定向发放（只能由管理员发放）。
      * <p>
-     * 定向发放的券**不进入公开领取流程**，因此不参与 Redis 的发放总量/每人限领计数
-     * （那两个计数器只由 {@code claim()} 维护）。这正是它能绕过限量的原因，
-     * 也决定了 {@code getClaimableList} 必须把它过滤掉。
+     * 定向发放的券不进入公开领取流程，因此不计入 {@code claimedCount} 与公开限量约束，
+     * {@code getClaimableList} 也会将其过滤。
      * </p>
      */
     private Integer issueType;

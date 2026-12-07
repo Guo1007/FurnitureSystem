@@ -5,17 +5,12 @@ import gcy.system.service.IOrderService;
 import gcy.system.utils.OrderStatus;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.redisson.api.RLock;
-import org.redisson.api.RedissonClient;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
 import java.time.LocalDateTime;
 import java.util.List;
-import java.util.concurrent.TimeUnit;
-
-import static gcy.system.utils.RedisConstants.ORDER_AUTO_RECEIVE_TASK_KEY;
 
 /**
  * 已发货订单自动确认收货调度器。
@@ -26,8 +21,8 @@ import static gcy.system.utils.RedisConstants.ORDER_AUTO_RECEIVE_TASK_KEY;
  * 本调度器在发货超过配置天数后代为确认收货，让订单正常进入已完成。
  * </p>
  * <p>
- * 自动收货天数可通过 {@code order.auto-receive-days} 配置，默认 10 天。
- * 使用 Redisson 分布式锁确保多实例环境下只有一个实例执行。
+ * 自动收货天数可通过 {@code order.auto-receive-days} 配置，默认 10 天；
+ * 单笔确认复用用户手动确认收货逻辑，由数据库状态 CAS 保证幂等。
  * </p>
  *
  * @author 郭名城
@@ -42,8 +37,6 @@ public class AutoReceiveScheduler {
 
     private final IOrderService orderService;
 
-    private final RedissonClient redissonClient;
-
     /**
      * 发货后超过该天数即自动确认收货。
      */
@@ -55,13 +48,7 @@ public class AutoReceiveScheduler {
      */
     @Scheduled(cron = "0 0 * * * *", zone = "Asia/Shanghai")
     public void autoConfirmReceipt() {
-        RLock lock = redissonClient.getLock(ORDER_AUTO_RECEIVE_TASK_KEY);
-        boolean locked = false;
         try {
-            locked = lock.tryLock(0, 120, TimeUnit.SECONDS);
-            if (!locked) {
-                return;
-            }
             LocalDateTime cutoff = LocalDateTime.now().minusDays(autoReceiveDays);
             List<Long> orderIds = orderMapper.selectShippedOrdersBefore(cutoff);
             if (orderIds.isEmpty()) {
@@ -85,18 +72,8 @@ public class AutoReceiveScheduler {
                 }
             }
             log.info("自动确认收货完成: 成功={}, 失败={}, 总数={}", success, failed, orderIds.size());
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            log.error("自动确认收货任务获取锁被中断", e);
         } catch (Exception e) {
             log.error("自动确认收货任务执行失败", e);
-        } finally {
-            if (locked) {
-                try {
-                    lock.unlock();
-                } catch (Exception ignored) {
-                }
-            }
         }
     }
 }
