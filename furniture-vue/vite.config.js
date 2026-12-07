@@ -54,8 +54,6 @@ export default defineConfig({
         manualChunks(id) {
           if (!id.includes("node_modules")) return;
           if (id.includes("element-plus")) return "vendor-element";
-          if (id.includes("echarts") || id.includes("zrender")) return "vendor-echarts";
-          if (id.includes("langchain4j") || id.includes("ai/")) return "vendor-ai";
           if (
             id.includes("/vue/") ||
             id.includes("/vue-router/") ||
