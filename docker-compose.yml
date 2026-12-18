@@ -64,6 +64,7 @@ services:
       SPRING_DATA_REDIS_HOST: redis
       SPRING_DATA_REDIS_PORT: 6379
       CHAT_AI_API_KEY: ${CHAT_AI_API_KEY}
+      CHAT_AI_MODEL: ${CHAT_AI_MODEL:-qwen4-max}
       EMBEDDING_KEY: ${EMBEDDING_KEY}
       LANGCHAIN_REDIS_HOST: redis
       MAIL_HOST: ${MAIL_HOST:-smtp.qq.com}
