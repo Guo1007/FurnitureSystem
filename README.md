@@ -89,7 +89,7 @@ FurnitureSystem/
 ├── sql/                    # 数据库脚本
 │   └── furniture-system.sql           # 完整数据库结构 + 初始数据
 ├── packet-sniffer/         # HTTPS 加密验证工具（抓包对比 443 密文 / 80 明文，答辩演示用）
-├── docs/                   # 项目文档（退款设计、代码审查记录）
+├── docs/                   # 项目文档（按设计、UI、审查、架构、答辩分类，见 docs/README.md）
 ├── docker/                 # Docker 配置（Nginx、Dockerfile）
 ├── docker-compose.yml      # 一键部署编排
 └── pom.xml
@@ -97,12 +97,14 @@ FurnitureSystem/
 
 ## 📚 文档
 
-- `docs/refund-feature-design.md` — 退款/售后功能 & 订单页签设计方案
-- `docs/系统代码全面审查报告.md` — 全量代码审查（P0/P1/P2 分级问题与修复状态）
-- `docs/修复清单-批次1-5.md` — 近年修复批次记录（CORS 403、支付日志降噪、地址保存策略、倒计时与自动收货提示等）
-- `docs/code-review-findings.md` — 后端代码审查问题与修复记录（含安全加固、验证要点）
-- `docs/UI重构实施清单-暖棕统一.md` — 前端暖棕主题统一与后台布局收口清单
-- `docs/module_map.html` / `module_map.png` — 全栈功能模块总览图（HTML 为源，浏览器截图导出 PNG）
+- `docs/README.md` — 文档目录索引
+- `docs/design/refund-feature-design.md` — 退款/售后功能 & 订单页签设计方案
+- `docs/review/系统代码全面审查报告.md` — 全量代码审查（P0/P1/P2 分级问题与修复状态）
+- `docs/review/修复清单-批次1-5.md` — 近年修复批次记录（CORS 403、支付日志降噪、地址保存策略、倒计时与自动收货提示等）
+- `docs/review/code-review-findings.md` — 后端代码审查问题与修复记录（含安全加固、验证要点）
+- `docs/ui/UI重构实施清单-暖棕统一.md` — 前端暖棕主题统一与后台布局收口清单
+- `docs/architecture/diagrams/module_map_v3.html` / `module_map_v3.png` — 技术亮点与功能全景图（最新版，HTML 为源，浏览器截图导出 PNG）
+- `docs/architecture/diagrams/module_map.html` / `module_map.png` — 全栈功能模块总览图（历史版本）
 - `packet-sniffer/README` 无独立文档，`sniffer.py` 头部注释含使用说明（需管理员权限 + Npcap，用于验证 HTTPS 加密）
 
 ## 🚀 快速开始
