@@ -2,8 +2,10 @@ package gcy.ai.tools;
 
 import cn.hutool.json.JSONUtil;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import dev.langchain4j.agent.tool.P;
 import dev.langchain4j.agent.tool.Tool;
 import dev.langchain4j.agent.tool.ToolMemoryId;
+import gcy.ai.tools.FurnitureSetPlanner.BedPreference;
 import gcy.system.entity.dto.OrderEstimateDTO;
 import gcy.system.entity.dto.OrderItemDTO;
 import gcy.system.entity.dto.Result;
@@ -24,6 +26,7 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -624,57 +627,133 @@ public class FurnitureTools {
     /**
      * 按场景与预算规划套装。
      * <p>
-     * 组合与算价全部在后端完成，模型只负责传场景和预算——让大模型做加法必然算错。
-     * 选品由 {@link FurnitureSetPlanner} 完成：先保证该场景的核心家具各一件，
-     * 再用剩余预算补配件；核心件放不进预算时如实说明缺少哪类，而不是拿配件凑数。
+     * 组合与算价全部在后端完成，支持床型硬约束、跨系列显式必备项与两阶段预算预留。
+     * 存在硬性未满足项时不输出 [套装] 标记，由模型如实说明缺失原因。
      * </p>
      *
-     * @param scene  场景关键词
-     * @param budget 预算（元），可为空
-     * @return 套装清单与套装标记
+     * @param memoryId      会话记忆ID，由框架注入
+     * @param scene         场景关键词
+     * @param budget        预算（元），可为空
+     * @param avoidIds      不想再要的商品ID列表
+     * @param requiredItems 必须配齐的商品关键词列表
+     * @param bedPreference 床型偏好（single/double）
+     * @return 套装清单与套装标记，或未满足要求说明
      */
     @Tool("""
             按场景和预算规划一套家具。仅当用户表达整屋或成套购买意图时调用。
-            scene 只能取 客厅、卧室、书房、餐厅 之一。
-            budget 为人民币整数元；用户没有提到预算时，不要包含 budget 字段（不要传 null、None 或空值）。
+            scene 必填，只能取 客厅、卧室、书房、餐厅 之一。
+            budget 为人民币整数元；用户没有提到预算时不要传该参数。
             avoidIds 传用户明确不想再要的商品ID（逗号分隔，如 1417,1420），没有就不传。
-            会优先保证床、沙发、书桌、餐桌等核心家具，再补配件；预算不足时会说明缺哪类核心件。
-            返回套装清单、商品总价与预算余额，末尾附套装标记。
-            严禁自行编造商品，也严禁改动返回中的任何金额。
+            requiredItems 传用户明确要求必须配齐的商品关键词（逗号分隔，如 衣柜,电脑桌），只放用户明确提出的商品，没有就不传。
+            bedPreference 仅当用户明确提出一个人住/单人睡/要单人床（传 single）或要双人床（传 double）时传入，未提及不要传，不得替用户假设。
+            若返回未满足要求或未包含 [套装] 标记，必须原样转述缺失项和原因并询问是否放宽条件，严禁自行调用搜索工具凑数或编造套装。
             """)
-    public String planFurnitureSet(String scene, Integer budget, String avoidIds) {
-        log.debug("调用planFurnitureSet, scene={}, budget={}, avoidIds={}", scene, budget, avoidIds);
-        String typeName = matchSceneToType(scene == null ? "" : scene.trim());
+    public String planFurnitureSet(
+            @ToolMemoryId String memoryId,
+            @P(value = "场景：客厅、卧室、书房、餐厅 之一", required = true) String scene,
+            @P(value = "预算整数元；用户未提预算时不传", required = false) Integer budget,
+            @P(value = "用户明确不要的商品ID，逗号分隔", required = false) String avoidIds,
+            @P(value = "用户明确要求必须配齐的商品关键词，逗号分隔，如 衣柜,电脑桌；没有不传", required = false) String requiredItems,
+            @P(value = "床型偏好：single/单人/单人床 或 double/双人/双人床；仅用户明确提及才传，未提不传", required = false) String bedPreference) {
+        long startNs = System.nanoTime();
+        String trimmedScene = scene == null ? "" : scene.trim();
+        String typeName = trimmedScene.isEmpty() ? null : matchSceneToType(trimmedScene);
         if (typeName == null) {
+            auditPlanSet(memoryId, scene, null, budget, null, avoidIds, requiredItems, bedPreference,
+                    "invalid_scene", List.of(), null, List.of(), List.of(), startNs);
             return "目前只支持按「客厅」「卧室」「书房」「餐厅」四个场景搭配，请先确认用户想布置哪个场景。";
         }
+
+        BedPreference bedPref = parseBedPreference(bedPreference);
+        if (bedPref == null) {
+            auditPlanSet(memoryId, scene, typeName, budget, null, avoidIds, requiredItems, bedPreference,
+                    "invalid_bed_pref", List.of(), null, List.of(), List.of("无法识别的床型偏好"), startNs);
+            return "床型偏好只支持 single（单人/单人床）或 double（双人/双人床），请向用户确认或省略该参数。";
+        }
+        if (!"卧室系列".equals(typeName) && bedPref != BedPreference.ANY) {
+            auditPlanSet(memoryId, scene, typeName, budget, null, avoidIds, requiredItems, bedPreference,
+                    "invalid_bed_pref", List.of(), null, List.of(), List.of("非卧室场景不支持床型偏好"), startNs);
+            return "床型偏好仅适用于「卧室」场景搭配；当前场景为「" + trimmedScene + "」，请省略床型偏好或改为卧室后重试。";
+        }
+
+        if (budget == null) {
+            auditPlanSet(memoryId, scene, typeName, null, null, avoidIds, requiredItems, bedPreference,
+                    "budget_missing", List.of(), null, List.of(), List.of(), startNs);
+            return "请先向用户确认本次搭配的预算（例如 8000 元），确认后再为其规划套装。";
+        }
+
         // 模型可能把「八千」解析成 8 或 800000，钳制到可解释区间，避免生成荒唐方案
-        int cap = budget == null ? 8000 : Math.max(500, Math.min(budget, 100000));
+        int cap = Math.max(500, Math.min(budget, 100000));
 
         FurnitureType type = furnitureTypeMapper.selectList(
                         new LambdaQueryWrapper<FurnitureType>().eq(FurnitureType::getName, typeName))
                 .stream().findFirst().orElse(null);
         if (type == null) {
-            return "暂时取不到「" + scene + "」的分类信息，请稍后再试。";
+            auditPlanSet(memoryId, scene, typeName, budget, cap, avoidIds, requiredItems, bedPreference,
+                    "invalid_type", List.of(), null, List.of(), List.of(), startNs);
+            return "暂时取不到「" + trimmedScene + "」的分类信息，请稍后再试。";
         }
-        // 不能再用 LIMIT 30：按推荐位/销量排序时，便宜的核心家具往往排在 30 条之外，
-        // 最终只剩配件被选中。该场景在售商品数量有限，全量取回后交给选品器按核心品类优先挑。
+
+        // 全量取回该场景在售商品，避免按推荐/销量截断导致平价核心家具漏选
         List<Furniture> candidates = furnitureMapper.selectList(
                 new LambdaQueryWrapper<Furniture>()
                         .select(Furniture::getId, Furniture::getFName, Furniture::getPrice,
-                                Furniture::getStock, Furniture::getIsRecommended, Furniture::getSaleCount)
+                                Furniture::getStock, Furniture::getIsRecommended, Furniture::getSaleCount,
+                                Furniture::getTypeId)
                         .eq(Furniture::getTypeId, type.getId())
                         .gt(Furniture::getStock, 0)
                         .orderByAsc(Furniture::getId)
         );
-        if (candidates.isEmpty()) {
+        if (candidates == null || candidates.isEmpty()) {
+            auditPlanSet(memoryId, scene, typeName, budget, cap, avoidIds, requiredItems, bedPreference,
+                    "empty_candidates", List.of(), null, List.of(), List.of(), startNs);
             return "「" + typeName + "」下暂时没有在售商品，建议推荐其他系列。";
         }
 
         Set<Long> avoid = parseAvoidIds(avoidIds);
-        FurnitureSetPlanner.Plan plan = FurnitureSetPlanner.plan(typeName, candidates, cap, avoid);
+        List<String> requiredList = parseRequiredItems(requiredItems);
+        List<Furniture> crossSeriesCandidates = List.of();
+        if (!requiredList.isEmpty()) {
+            List<Furniture> others = furnitureMapper.selectList(
+                    new LambdaQueryWrapper<Furniture>()
+                            .select(Furniture::getId, Furniture::getFName, Furniture::getPrice,
+                                    Furniture::getStock, Furniture::getIsRecommended, Furniture::getSaleCount,
+                                    Furniture::getTypeId)
+                            .ne(Furniture::getTypeId, type.getId())
+                            .gt(Furniture::getStock, 0)
+                            .orderByAsc(Furniture::getId)
+            );
+            if (others != null) {
+                crossSeriesCandidates = others;
+            }
+        }
+
+        FurnitureSetPlanner.Plan plan = FurnitureSetPlanner.plan(
+                typeName, candidates, crossSeriesCandidates, cap, avoid, requiredList, bedPref);
+
+        if (!plan.unmetRequirements().isEmpty()) {
+            List<String> reasons = plan.unmetRequirements().stream()
+                    .map(u -> u.name() + "：" + u.reason())
+                    .toList();
+            auditPlanSet(memoryId, scene, typeName, budget, cap, avoidIds, requiredItems, bedPreference,
+                    "unmet", List.of(), BigDecimal.ZERO, List.of(), reasons, startNs);
+            StringBuilder sb = new StringBuilder();
+            sb.append(String.format("【%s套装未满足要求】预算 ¥%d，以下明确要求无法满足，暂未生成可加购套装：\n",
+                    trimmedScene, cap));
+            for (FurnitureSetPlanner.UnmetRequirement u : plan.unmetRequirements()) {
+                sb.append("- ").append(u.name()).append("：").append(u.reason()).append('\n');
+            }
+            sb.append("请如实告知用户上述缺失项与原因，并询问是否愿意放宽条件（如不限床型、调整必备商品或提高预算），或单独选购其他商品。");
+            return sb.toString();
+        }
+
         List<Furniture> picked = plan.picked();
         if (picked.isEmpty()) {
+            List<String> missingNames = plan.missingCore().stream()
+                    .map(FurnitureSetPlanner.MissingCore::name)
+                    .toList();
+            auditPlanSet(memoryId, scene, typeName, budget, cap, avoidIds, requiredItems, bedPreference,
+                    "empty_plan", List.of(), BigDecimal.ZERO, missingNames, List.of(), startNs);
             if (plan.coreMinimum().signum() > 0) {
                 return String.format("预算 ¥%d 连核心家具都配不齐（核心件最低合计约 ¥%s）。建议提高预算，或先告诉我最想先买哪一件。",
                         cap, plan.coreMinimum());
@@ -690,7 +769,7 @@ public class FurnitureTools {
         BigDecimal total = plan.total();
         BigDecimal capValue = BigDecimal.valueOf(cap);
         StringBuilder sb = new StringBuilder();
-        sb.append(String.format("【%s套装规划】预算 ¥%d，选中 %d 件：\n", scene, cap, picked.size()));
+        sb.append(String.format("【%s套装规划】预算 ¥%d，选中 %d 件：\n", trimmedScene, cap, picked.size()));
         for (Furniture f : picked) {
             sb.append(String.format("- %s [商品:%d] ¥%s（库存%d件）\n",
                     f.getFName(), f.getId(), f.getPrice(), f.getStock()));
@@ -706,11 +785,13 @@ public class FurnitureTools {
 
         // 套装标记由后端生成、模型原样转述，金额不经过模型计算
         Map<String, Object> payload = new HashMap<>();
-        payload.put("scene", scene);
+        payload.put("scene", trimmedScene);
         payload.put("budget", cap);
         payload.put("total", total);
         List<Map<String, Object>> itemNodes = new ArrayList<>();
+        List<Long> pickedIds = new ArrayList<>(picked.size());
         for (Furniture f : picked) {
+            pickedIds.add(f.getId());
             Map<String, Object> node = new HashMap<>();
             node.put("id", f.getId());
             node.put("qty", 1);
@@ -718,7 +799,64 @@ public class FurnitureTools {
         }
         payload.put("items", itemNodes);
         sb.append("[套装]").append(JSONUtil.toJsonStr(payload)).append("[/套装]");
+
+        List<String> missingNames = plan.missingCore().stream()
+                .map(FurnitureSetPlanner.MissingCore::name)
+                .toList();
+        auditPlanSet(memoryId, scene, typeName, budget, cap, avoidIds, requiredItems, bedPreference,
+                "success", pickedIds, total, missingNames, List.of(), startNs);
         return sb.toString();
+    }
+
+    /**
+     * 解析床型偏好；未识别的非空值返回 null 交由上层阻断，防止静默降级。
+     */
+    static BedPreference parseBedPreference(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return BedPreference.ANY;
+        }
+        String norm = raw.trim().toLowerCase();
+        if ("single".equals(norm) || "单人".equals(norm) || "单人床".equals(norm)) {
+            return BedPreference.SINGLE;
+        }
+        if ("double".equals(norm) || "双人".equals(norm) || "双人床".equals(norm)) {
+            return BedPreference.DOUBLE;
+        }
+        return null;
+    }
+
+    static List<String> parseRequiredItems(String requiredItems) {
+        if (requiredItems == null || requiredItems.isBlank()) {
+            return List.of();
+        }
+        Set<String> items = new LinkedHashSet<>();
+        for (String token : requiredItems.replaceAll("[\\[\\]{}\"']", "").split("[,，、\\n]+")) {
+            String trimmed = token.trim();
+            if (!trimmed.isEmpty()) {
+                items.add(trimmed);
+            }
+        }
+        return List.copyOf(items);
+    }
+
+    private void auditPlanSet(String memoryId,
+                              String scene,
+                              String typeName,
+                              Integer budgetRaw,
+                              Integer budgetCap,
+                              String avoidIds,
+                              String requiredItems,
+                              String bedPreferenceRaw,
+                              String exit,
+                              List<Long> pickedIds,
+                              BigDecimal total,
+                              List<String> missingCore,
+                              List<String> unmetReasons,
+                              long startNs) {
+        long elapsedMs = (System.nanoTime() - startNs) / 1_000_000L;
+        log.info("[planFurnitureSet] memoryId={}, scene={}, typeName={}, budgetRaw={}, budgetCap={}, avoidIds={}, requiredItems={}, bedPreferenceRaw={}, exit={}, pickedIds={}, total={}, missingCore={}, unmetReasons={}, elapsedMs={}",
+                memoryId, scene, typeName, budgetRaw, budgetCap, avoidIds, requiredItems, bedPreferenceRaw,
+                exit, pickedIds, total, missingCore, unmetReasons, elapsedMs);
     }
 
     /**
