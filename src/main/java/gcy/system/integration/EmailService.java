@@ -1,7 +1,6 @@
 package gcy.system.integration;
 
 import gcy.system.utils.CouponGrantScene;
-import jakarta.mail.MessagingException;
 import jakarta.mail.internet.MimeMessage;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -63,8 +62,20 @@ public class EmailService {
             helper.setText(html, true);
             mailSender.send(message);
             log.info("HTML邮件已发送至 {}", to);
-        } catch (MessagingException e) {
-            log.error("HTML邮件发送失败: {}", to, e);
+        } catch (Exception e) {
+            log.error("HTML邮件发送失败: to={}, subject={}", to, subject, e);
+        }
+    }
+
+    /**
+     * 渲染 Thymeleaf 模板并投递邮件（统一捕获模板渲染及邮件发送异常）。
+     */
+    private void renderAndSend(String to, String subject, String templateName, Context context) {
+        try {
+            String html = templateEngine.process(templateName, context);
+            sendHtmlEmail(to, subject, html);
+        } catch (Exception e) {
+            log.error("邮件模板渲染或发送失败: to={}, subject={}, template={}", to, subject, templateName, e);
         }
     }
 
@@ -86,8 +97,7 @@ public class EmailService {
         context.setVariable("expireMinutes", expireMinutes);
         context.setVariable("sendTime", LocalDateTime.now().format(FORMATTER));
 
-        String html = templateEngine.process("email/verify-code", context);
-        sendHtmlEmail(to, "验证码", html);
+        renderAndSend(to, "验证码", "email/verify-code", context);
     }
 
     /**
@@ -119,8 +129,7 @@ public class EmailService {
         context.setVariable("refundRemark", refundRemark);
         context.setVariable("sendTime", LocalDateTime.now().format(FORMATTER));
 
-        String html = templateEngine.process("email/order-status", context);
-        sendHtmlEmail(to, title, html);
+        renderAndSend(to, title, "email/order-status", context);
     }
 
     /**
@@ -139,8 +148,7 @@ public class EmailService {
         context.setVariable("content", content);
         context.setVariable("sendTime", LocalDateTime.now().format(FORMATTER));
 
-        String html = templateEngine.process("email/notification", context);
-        sendHtmlEmail(to, title, html);
+        renderAndSend(to, title, "email/notification", context);
     }
 
     /**
@@ -180,8 +188,7 @@ public class EmailService {
         context.setVariable("remark", (remark == null || remark.isBlank()) ? null : remark);
         context.setVariable("sendTime", LocalDateTime.now().format(FORMATTER));
 
-        String html = templateEngine.process("email/coupon-" + grantScene.getCode(), context);
-        sendHtmlEmail(to, grantScene.getTitle(), html);
+        renderAndSend(to, grantScene.getTitle(), "email/coupon-" + grantScene.getCode(), context);
     }
 
     /**
@@ -204,8 +211,8 @@ public class EmailService {
         context.setVariable("title", title);
         context.setVariable("content", content);
         context.setVariable("sendTime", LocalDateTime.now().format(FORMATTER));
-        String html = templateEngine.process("email/notification", context);
         try {
+            String html = templateEngine.process("email/notification", context);
             List<MimeMessage> messages = new ArrayList<>(emails.size());
             for (String to : emails) {
                 MimeMessage message = mailSender.createMimeMessage();
@@ -219,7 +226,7 @@ public class EmailService {
             }
             mailSender.send(messages.toArray(new MimeMessage[0]));
             log.info("通知邮件批量发送完成，共 {} 封", emails.size());
-        } catch (MessagingException e) {
+        } catch (Exception e) {
             log.error("通知邮件批量发送失败，收件人 {} 位", emails.size(), e);
         }
     }
@@ -242,7 +249,6 @@ public class EmailService {
         context.setVariable("totalCount", totalCount);
         context.setVariable("sendTime", LocalDateTime.now().format(FORMATTER));
 
-        String html = templateEngine.process("email/stock-alert", context);
-        sendHtmlEmail(to, title, html);
+        renderAndSend(to, title, "email/stock-alert", context);
     }
 }

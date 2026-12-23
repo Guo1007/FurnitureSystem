@@ -21,24 +21,20 @@ spring:
     encoding: UTF-8
     cache: true
 
-  # 异步任务线程池（@Async 使用，避免 SimpleAsyncTaskExecutor 无限创建线程）
+  # 定时任务线程池（@Scheduled 使用）。
+  # 当前共有 5 个定时任务（OrderTimeoutScheduler / AutoReceiveScheduler / StockAlertScheduler
+  # 在每日 10:00、18:00 整点会同秒触发，加上 AiKeepAliveScheduler 最坏阻塞 30s 与
+  # AiReviewCompensationScheduler 串行补审），给 5 个线程避免互相排队顺延。
+  # 注：@Async 异步线程池由 MvcConfig 统一注册多套隔离 Executor，此处不再配置 spring.task.execution，
+  # 避免与 @Bean Executor 共存时触发自动配置失效（配置不生效陷阱）。
   task:
-    execution:
-      pool:
-        core-size: 4
-        max-size: 8
-        queue-capacity: 200
-      thread-name-prefix: async-
-
-    # 定时任务线程池（@Scheduled 使用）。
-    # Spring Boot 默认只有 1 个调度线程，而 AiKeepAliveScheduler 的心跳内部用
-    # .block(Duration.ofSeconds(30)) 同步等待，最坏情况下会独占该线程 30 秒，
-    # 把每分钟执行的 OrderTimeoutScheduler（订单超时取消）顺延同样时长。
-    # 这里给 3 个线程，让 AI 心跳与三个订单/库存定时任务互不阻塞。
     scheduling:
       pool:
-        size: 3
+        size: 5
       thread-name-prefix: sched-
+      shutdown:
+        await-termination: true
+        await-termination-period: 30s
 
   web:
     resources:
@@ -96,6 +92,9 @@ langchain4j:
       model-name: ${CHAT_AI_MODEL:qwen3.7-plus}
       temperature: 0.3
       top-p: 0.8
+      # 仅用于 AiReviewAsyncService 异步内容/昵称审核：快速失败后降级转人工复审，避免慢响应长期占满审核线程
+      timeout: 20s
+      max-retries: 1
       log-requests: ${LANGCHAIN_LOG_REQUESTS:false}
       log-responses: ${LANGCHAIN_LOG_RESPONSES:false}
     embedding-model:
@@ -152,6 +151,7 @@ alipay:
 
 server:
   port: 8081
+  shutdown: graceful
 
 # SpringDoc OpenAPI 配置
 springdoc:
